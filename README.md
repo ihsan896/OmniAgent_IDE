@@ -3,10 +3,6 @@
 **OmniAgent_İDE** is an open-source, zero-censorship hybrid **local & cloud desktop AI IDE** built with PySide6 for **unrestricted vibe coding**, cybersecurity research, and reverse engineering.
 
 Designed to operate without artificial guardrails or preachy refusals, OmniAgent_İDE attaches directly to **any project folder on your host PC** to read, patch, run terminal commands, inspect process memory, and connect external MCP servers — while keeping all IDE runtime state (`cache/`, `logs/`, API keys, chats, and settings) strictly isolated from your target codebase.
-
----
----
-
 ## Key Features
 
 - **Zero-Censorship & Unfiltered Vibe Coding Engine:** Built natively for `abliterated` and uncensored local Ollama models, `BLOCK_NONE` safety overrides across all supported filter categories, and an unthrottled technical research directive (`COMMON_RESEARCH_DIRECTIVE`) across all providers.
