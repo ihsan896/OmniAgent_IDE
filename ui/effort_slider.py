@@ -34,9 +34,9 @@ EXECUTION_MODE_STYLES = {
 }
 
 EXECUTION_MODE_TOOLTIPS = {
-    "Turbo": "Tam otonom yürütme: tüm araçlar onay sormadan çalışır.",
-    "Full Ask": "Kontrollü yürütme: yazma, yamalama, terminal ve bellek okuma öncesi GUI onayı ister.",
-    "Read-Only": "Salt-okunur mod: yalnızca okuma ve analiz araçları aktiftir; yazma ve terminal kesin engellidir.",
+    "Turbo": "Turbo — Fully autonomous execution: all tools run without confirmation.",
+    "Full Ask": "Full Ask — Supervised execution: requests GUI approval before write, patch, terminal, and memory read.",
+    "Read-Only": "Read-Only — Strict read-only mode: only inspection tools are available; writes and terminal are blocked.",
 }
 
 

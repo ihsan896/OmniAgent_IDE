@@ -20,7 +20,7 @@ from ui.theme_manager import THEMES, apply_settings_to_app, get_theme
 from ui.tool_approval_dialog import ToolApprovalDialog
 from core.agent import OmniAgent, OLLAMA_MODEL_MAPPING
 from core.catalog import CatalogManager, has_any_cloud_api_key
-from core.i18n import set_language, t
+from core.i18n import get_language, set_language, t
 from core.paths import (
     CHATS_DIR as _CHATS_PATH,
     LOGS_DIR as _LOGS_PATH,
@@ -137,7 +137,7 @@ class AgentWorker(QThread):
                 return
             error_msg = str(e)
             if "connection" in error_msg.lower() or "connect" in error_msg.lower():
-                error_msg = "Ollama çalışmıyor veya modele erişilemiyor. Lütfen terminalden 'ollama serve' komutuyla başlatın."
+                error_msg = t("ollama_connect_err")
 
             # Hata logunu mutlak logs/ dizinine kaydet
             try:
@@ -503,10 +503,10 @@ class MainWindow(QMainWindow):
                 safe_name = html_lib.escape(entry["display_name"])
                 safe_prov = html_lib.escape(entry["provider"].upper())
                 self.chat_panel.append_message(
-                    "Sistem",
-                    f"Model değiştirildi: <b>{safe_name}</b> ({safe_prov})",
+                    t("system_sender"),
+                    t("model_changed", name=safe_name, provider=safe_prov),
                     is_user=False,
-                    allow_html=True
+                    allow_html=True,
                 )
 
     def _ensure_local_fallback_if_no_cloud_keys(self) -> bool:
@@ -635,17 +635,17 @@ class MainWindow(QMainWindow):
         self._refresh_model_combo(preserve_active=True)
         self._apply_model_at_index(self.model_combo.currentIndex(), announce=False)
         self.chat_panel.append_message(
-            "Sistem",
-            "Model listesi güncellendi ve anında uygulandı.",
-            is_user=False
+            t("system_sender"),
+            t("models_updated"),
+            is_user=False,
         )
 
     def _on_api_keys_updated(self):
         self.agent.reload_api_keys()
         self.chat_panel.append_message(
-            "Sistem",
-            "API anahtarları yeniden yüklendi (yeniden başlatma gerekmez).",
-            is_user=False
+            t("system_sender"),
+            t("keys_updated"),
+            is_user=False,
         )
 
     def _sync_ui_from_agent(self):
@@ -693,8 +693,8 @@ class MainWindow(QMainWindow):
         self.agent.set_execution_mode(mode)
         safe_mode = html_lib.escape(self.agent.execution_mode)
         self.chat_panel.append_message(
-            "Sistem",
-            f"Yürütme modu değiştirildi: <b>{safe_mode}</b>",
+            t("system_sender"),
+            t("mode_changed", mode=safe_mode),
             is_user=False,
             allow_html=True,
         )
@@ -794,7 +794,7 @@ class MainWindow(QMainWindow):
         self._stop_worker()
         self.agent.reset_conversation()
         self.chat_panel.browser.clear()
-        self.chat_panel.append_message("Sistem", "Yeni sohbet başlatıldı.", is_user=False)
+        self.chat_panel.append_message(t("system_sender"), t("new_chat_started"), is_user=False)
         self.workspace_tree.refresh_chat_list()
 
     def load_selected_chat(self, item):
@@ -807,7 +807,7 @@ class MainWindow(QMainWindow):
         self.reload_chat_ui()
         safe_title = html_lib.escape(str(self.agent.chat_title))
         self.chat_panel.append_message(
-            "Sistem", f"Sohbet yüklendi: <b>{safe_title}</b>", is_user=False, allow_html=True
+            t("system_sender"), t("chat_loaded", title=safe_title), is_user=False, allow_html=True
         )
 
     def reload_chat_ui(self):
@@ -843,16 +843,16 @@ class MainWindow(QMainWindow):
     # ──────────────────────────────────────────
     def change_workspace(self):
         from PySide6.QtWidgets import QFileDialog
-        directory = QFileDialog.getExistingDirectory(self, "Çalışma Dizinini Seç")
+        directory = QFileDialog.getExistingDirectory(self, t("select_workspace_dialog"))
         if directory and os.path.isdir(directory):
             resolved = str(self.agent.set_workspace(directory))
             self.workspace_tree.set_root(resolved)
             safe_dir = html_lib.escape(resolved)
             self.chat_panel.append_message(
-                "Sistem",
-                f"Hedef proje workspace bağlandı: <b>{safe_dir}</b>",
+                t("system_sender"),
+                t("workspace_attached", path=safe_dir),
                 is_user=False,
-                allow_html=True
+                allow_html=True,
             )
             self.agent.conversation_history.append({
                 "role": "user",
@@ -872,15 +872,15 @@ class MainWindow(QMainWindow):
             if result.get("success"):
                 content = result.get("content", "")
                 self.chat_panel.append_markdown(
-                    "Dosya İçeriği", f"**{file_path}**\n```\n{content[:2000]}\n```"
+                    t("file_content_sender"), f"**{file_path}**\n```\n{content[:2000]}\n```"
                 )
                 if len(content) > 2000:
                     self.chat_panel.append_message(
-                        "Sistem", "<i>İlk 2000 karakter gösterildi.</i>", is_user=False, allow_html=True
+                        t("system_sender"), t("file_preview_truncated"), is_user=False, allow_html=True
                     )
             else:
                 self.chat_panel.append_message(
-                    "Hata", f"Dosya okunamadı: {result.get('error')}"
+                    t("error_sender"), t("file_read_error", error=result.get("error"))
                 )
 
     # ──────────────────────────────────────────
@@ -889,9 +889,9 @@ class MainWindow(QMainWindow):
     def process_message(self, message: str):
         if self._worker is not None and self._worker.isRunning():
             self.chat_panel.append_message(
-                "Sistem",
-                "Önceki işlem henüz devam ediyor. Lütfen tamamlanmasını bekleyin.",
-                is_user=False
+                t("system_sender"),
+                t("prev_task_running"),
+                is_user=False,
             )
             return
 
@@ -900,7 +900,7 @@ class MainWindow(QMainWindow):
         
         # Canlı Sayaç ve Durum Metni Başlat (timer ile status metni çakışmaz)
         self.thinking_seconds = 0
-        self._thinking_status_text = "OmniAgent_İDE düşünüyor..."
+        self._thinking_status_text = t("thinking_default")
         self._render_thinking_label()
         self.chat_panel.lbl_thinking.show()
         
@@ -943,8 +943,8 @@ class MainWindow(QMainWindow):
     def _render_thinking_label(self):
         mins = self.thinking_seconds // 60
         secs = self.thinking_seconds % 60
-        time_str = f"{mins} dk {secs} sn" if mins > 0 else f"{secs} sn"
-        status_text = getattr(self, "_thinking_status_text", "OmniAgent_İDE düşünüyor...")
+        time_str = t("time_min_sec", mins=mins, secs=secs) if mins > 0 else t("time_sec_only", secs=secs)
+        status_text = getattr(self, "_thinking_status_text", t("thinking_default"))
         self.chat_panel.lbl_thinking.setText(f"{status_text} ({time_str})")
 
     def update_thinking_status(self, msg: str):
@@ -988,7 +988,7 @@ class MainWindow(QMainWindow):
 
         safe_err = html_lib.escape(str(error))
         self.chat_panel.append_message(
-            "Hata", f"<span style='color:#FF6B6B;'>{safe_err}</span>", is_user=False, allow_html=True
+            t("error_sender"), f"<span style='color:#FF6B6B;'>{safe_err}</span>", is_user=False, allow_html=True
         )
         self._worker = None
         self.chat_panel.btn_send.setEnabled(True)
@@ -998,15 +998,18 @@ class MainWindow(QMainWindow):
     # İZLEYİCİ
     # ──────────────────────────────────────────
     def update_monitor(self):
+        is_tr = get_language() == "TR"
         try:
             import psutil
-            ram_usage = f"%{psutil.virtual_memory().percent}"
+            pct = psutil.virtual_memory().percent
+            ram_usage = f"%{pct}" if is_tr else f"{pct}%"
         except ImportError:
             ram_usage = "N/A"
         stats = self.agent.get_context_stats()
         used_k = f"{stats['used_tokens'] / 1000.0:.1f}K"
         max_k = f"{stats['max_ctx'] / 1000.0:.0f}K"
-        ctx_label = f"Ctx: ~{used_k} / {max_k} (%{stats['fill_pct']}) | {stats['message_count']} msg"
+        fill_str = f"%{stats['fill_pct']}" if is_tr else f"{stats['fill_pct']}%"
+        ctx_label = f"Ctx: ~{used_k} / {max_k} ({fill_str}) | {stats['message_count']} msg"
         self.effort_slider.update_monitor(ram_usage, ctx_label, fill_pct=stats["fill_pct"])
 
     # ──────────────────────────────────────────
@@ -1056,20 +1059,20 @@ class MainWindow(QMainWindow):
     def trigger_web_search(self):
         from PySide6.QtWidgets import QInputDialog
         query, ok = QInputDialog.getText(
-            self, "Web Taraması", "Araştırılacak konuyu girin:"
+            self, t("web_search_title"), t("web_search_prompt")
         )
         if ok and query:
-            self.chat_panel.append_message("Kullanıcı (Sistem)", f"Web araması başlatıldı: {query}")
+            self.chat_panel.append_message(t("user_system_sender"), t("web_search_started", query=query))
             sys_msg = f"[SİSTEM DİREKTİFİ] Kullanıcı şu konu hakkında derinlemesine bir web araştırması yapmanı talep etti: '{query}'. Lütfen browser_search, browser_fetch ve browser_analyze araçlarını kullanarak kapsamlı araştırma yap."
             self.process_message(sys_msg)
 
     def trigger_rev_eng(self):
         from PySide6.QtWidgets import QInputDialog
         target, ok = QInputDialog.getText(
-            self, "Reverse Engineering", "Hedef dosya yolu, PID veya süreci girin:"
+            self, t("rev_eng_title"), t("rev_eng_prompt")
         )
         if ok and target:
-            self.chat_panel.append_message("Kullanıcı (Sistem)", f"Reverse Engineering başlatıldı: {target}")
+            self.chat_panel.append_message(t("user_system_sender"), t("rev_eng_started", target=target))
             sys_msg = f"[SİSTEM DİREKTİFİ] Kullanıcı şu hedef üzerinde tersine mühendislik ve dinamik analiz yapmanı talep etti: '{target}'. Lütfen list_processes, read_memory, execute_terminal gibi araçları kullanarak tam yetkili analiz et."
             self.process_message(sys_msg)
 
@@ -1091,18 +1094,18 @@ class MainWindow(QMainWindow):
     def trigger_ocr(self):
         from PySide6.QtWidgets import QFileDialog
         file_path, _ = QFileDialog.getOpenFileName(
-            self, "OCR İçin Görsel Seç", "", "Images (*.png *.jpg *.bmp)"
+            self, t("ocr_select_title"), "", "Images (*.png *.jpg *.bmp)"
         )
         if not file_path:
             return
 
         from tools import TOOLS
-        self.chat_panel.append_message("Sistem", "OCR işleniyor (arka planda)...", is_user=False)
+        self.chat_panel.append_message(t("system_sender"), t("ocr_processing"), is_user=False)
 
         def _on_ocr_done(result):
             if isinstance(result, dict) and result.get("success"):
                 text = result.get("text", "")
-                self.chat_panel.append_markdown("OCR Sonucu", f"**Tespit Edilen Metin:**\n\n{text}")
+                self.chat_panel.append_markdown(t("ocr_result_sender"), f"{t('ocr_detected_header')}\n\n{text}")
                 self.agent.conversation_history.append({
                     "role": "user",
                     "content": f"[Sistem Bilgisi] OCR İşlemi Yapıldı. Görselin içeriği:\n{text}"
@@ -1110,12 +1113,12 @@ class MainWindow(QMainWindow):
                 self.agent.save_chat()
             else:
                 err = result.get("error") if isinstance(result, dict) else str(result)
-                self.chat_panel.append_message("Hata", f"OCR başarısız: {err}")
+                self.chat_panel.append_message(t("error_sender"), t("ocr_failed", error=err))
 
         self._run_bg_task(
             TOOLS["ocr_image"],
             _on_ocr_done,
-            lambda err: self.chat_panel.append_message("Hata", f"OCR hatası: {err}"),
+            lambda err: self.chat_panel.append_message(t("error_sender"), t("ocr_failed", error=err)),
             file_path
         )
 
@@ -1123,7 +1126,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtWidgets import QInputDialog, QMessageBox
         import subprocess
         url, ok = QInputDialog.getText(
-            self, "GitHub Klonlama", "Repo URL'sini girin:"
+            self, t("git_clone_title"), t("git_clone_prompt")
         )
         if not (ok and url):
             return
@@ -1137,25 +1140,25 @@ class MainWindow(QMainWindow):
         ):
             QMessageBox.warning(
                 self,
-                "Geçersiz URL",
-                "Yalnızca geçerli ve güvenli git URL'leri (https://, http://, git@, ssh://) desteklenir."
+                t("git_invalid_url_title"),
+                t("git_invalid_url_msg"),
             )
             return
 
         raw_name = url.rstrip("/").split("/")[-1].removesuffix(".git")
         repo_name = os.path.basename(raw_name)
         if not repo_name or repo_name in (".", "..") or not re.fullmatch(r'[A-Za-z0-9._-]+', repo_name):
-            QMessageBox.warning(self, "Geçersiz Repo Adı", "Repo dizin adı geçersiz karakter içeriyor.")
+            QMessageBox.warning(self, t("git_invalid_repo_title"), t("git_invalid_repo_msg"))
             return
 
         repos_root = os.path.join(PROJECT_ROOT, "cache", "repos")
         clone_dir = os.path.abspath(os.path.join(repos_root, repo_name))
         if os.path.commonpath([os.path.abspath(repos_root), clone_dir]) != os.path.abspath(repos_root):
-            QMessageBox.warning(self, "Güvenlik Hatası", "Geçersiz hedef dizin yolu.")
+            QMessageBox.warning(self, t("git_sec_err_title"), t("git_sec_err_msg"))
             return
 
         os.makedirs(repos_root, exist_ok=True)
-        self.chat_panel.append_message("Sistem", f"Git deposu arka planda klonlanıyor: {repo_name}...", is_user=False)
+        self.chat_panel.append_message(t("system_sender"), t("git_cloning", repo=repo_name), is_user=False)
 
         def _do_clone():
             return subprocess.run(
@@ -1168,14 +1171,14 @@ class MainWindow(QMainWindow):
 
         def _on_clone_done(result):
             if result.returncode == 0:
-                QMessageBox.information(self, "Başarılı", f"Repo klonlandı!\nDizin: {clone_dir}")
+                QMessageBox.information(self, t("git_clone_ok_title"), t("git_clone_ok_msg", path=clone_dir))
             else:
-                QMessageBox.critical(self, "Hata", f"Git hatası:\n{result.stderr}")
+                QMessageBox.critical(self, t("error_sender"), t("git_clone_err_msg", error=result.stderr))
 
         def _on_clone_fail(err):
             if "timed out" in err.lower():
-                QMessageBox.critical(self, "Zaman Aşımı", "Git klonlama işlemi 60 saniyeyi aştığı için iptal edildi.")
+                QMessageBox.critical(self, t("git_timeout_title"), t("git_timeout_msg"))
             else:
-                self.chat_panel.append_message("Hata", err)
+                self.chat_panel.append_message(t("error_sender"), err)
 
         self._run_bg_task(_do_clone, _on_clone_done, _on_clone_fail)

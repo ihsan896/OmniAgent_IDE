@@ -42,14 +42,14 @@ echo "[1/4] Staging application files into /opt/omniagent-ide..."
 cp -a "$REPO_ROOT/main.py" "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" \
       "$BUILD_ROOT/opt/omniagent-ide/"
 
-# Embed Python dependency list directly inside the installed package
+# Embed mandatory Python core dependency list directly inside the installed package
+# (Optional OCR engine is installed non-fatally in postinst for Python 3.13 compatibility)
 cat << 'EOF' > "$BUILD_ROOT/opt/omniagent-ide/requirements.txt"
 PySide6>=6.5.0
 ollama>=0.4.0
 requests>=2.31.0
 beautifulsoup4>=4.12.0
 duckduckgo-search>=6.0.0
-rapidocr-onnxruntime>=1.3.0
 psutil>=5.9.0
 Pygments>=2.17.0
 tenacity>=8.2.0
@@ -129,7 +129,7 @@ Section: devel
 Priority: optional
 Architecture: ${ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: python3 (>= 3.10), python3-venv, python3-pip, curl, tar
+Depends: python3 (>= 3.10), python3-venv, python3-pip, curl, tar, libxcb-cursor0, libgl1, libegl1, libxkbcommon-x11-0
 Maintainer: OmniAgent_IDE Contributors <maintainers@omniagent-ide.local>
 Homepage: https://github.com/omniagent-ide/OmniAgent_IDE
 Description: Open-Source Hybrid Local & Cloud AI IDE
@@ -167,7 +167,9 @@ if [ "$1" = "configure" ]; then
         python3 -m venv "$APP_DIR/venv" || true
         if [ -x "$APP_DIR/venv/bin/python" ]; then
             "$APP_DIR/venv/bin/python" -m pip install --no-input -r "$APP_DIR/requirements.txt" --quiet || \
-                echo "[OmniAgent_IDE] Note: Dependencies will install automatically on first online launch."
+                echo "[OmniAgent_IDE] Note: Core dependencies will install automatically on first online launch."
+            "$APP_DIR/venv/bin/python" -m pip install --no-input "rapidocr-onnxruntime>=1.3.0" --quiet 2>/dev/null || \
+                "$APP_DIR/venv/bin/python" -m pip install --no-input rapidocr onnxruntime --quiet 2>/dev/null || true
         fi
     fi
 

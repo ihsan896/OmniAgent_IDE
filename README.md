@@ -1,13 +1,28 @@
-# OmniAgent_İDE
+# OmniAgent_İDE — Uncensored & Unfiltered Hybrid AI IDE
 
-**OmniAgent_İDE** is an open-source, hybrid **local & cloud desktop AI IDE** built with PySide6 for software engineering, cybersecurity research, and reverse engineering.
+**OmniAgent_İDE** is an open-source, zero-censorship hybrid **local & cloud desktop AI IDE** built with PySide6 for **unrestricted vibe coding**, cybersecurity research, and reverse engineering.
 
-Attach OmniAgent_İDE directly to **any project folder on your host PC** to read, patch, run terminal commands, inspect process memory, and connect external MCP servers — while keeping all IDE runtime state (`cache/`, `logs/`, API keys, chats, and settings) strictly isolated from your target codebase.
+Designed to operate without artificial guardrails or preachy refusals, OmniAgent_İDE attaches directly to **any project folder on your host PC** to read, patch, run terminal commands, inspect process memory, and connect external MCP servers — while keeping all IDE runtime state (`cache/`, `logs/`, API keys, chats, and settings) strictly isolated from your target codebase.
+
+---
+
+## Screenshots
+
+### Main IDE Workspace
+*Isolated host PC project tree, multi-provider selector, `Turbo` / `Full Ask` / `Read-Only` execution modes, live context/RAM bar, and quick shortcuts (`Web`, `Rev-Eng`, `OCR`, `GitHub`).*
+
+![OmniAgent_İDE Main Workspace](assets/screenshots/ide_workspace.png)
+
+### Full-Screen Welcome Setup (OOBE)
+| Step 1 — Personalization, Live Themes & Fonts | Step 3 — Cloud, Local (Ollama) or Hybrid Engine |
+|---|---|
+| ![Welcome Setup Screen](assets/screenshots/oobe_welcome.png) | ![Choose Your AI Engine Screen](assets/screenshots/oobe_ai_engine.png) |
 
 ---
 
 ## Key Features
 
+- **Zero-Censorship & Unfiltered Vibe Coding Engine:** Built natively for `abliterated` and uncensored local Ollama models, `BLOCK_NONE` safety overrides across all supported filter categories, and an unthrottled technical research directive (`COMMON_RESEARCH_DIRECTIVE`) across all providers.
 - **Host PC Workspace Isolation:** Open any project directory on your machine via the workspace panel or CLI (`omniagent /path/to/project`). File tools (`read_file`, `write_file`, `patch_file`, `list_dir`), `execute_terminal`, and agent context bind directly to the target project while IDE caches and logs remain isolated (`~/.local/share/OmniAgent_IDE` on Linux system installs, `%LOCALAPPDATA%\OmniAgent_IDE` on Windows installs, or portable alongside the app).
 - **Antigravity-Style 3 Execution Modes (`Turbo` | `Full Ask` | `Read-Only`):**
   - **`Turbo`:** Fully autonomous execution across all enabled tools and MCP servers.
@@ -61,14 +76,14 @@ flowchart TD
 
 ### Linux (Standalone `.deb` Package)
 
-A ready-to-install Debian/Ubuntu package can be built or installed directly from `linux/`:
+A ready-to-install Debian/Ubuntu/Parrot OS package can be built or installed directly from `linux/`:
 
 ```bash
 # Build the standalone .deb package (outputs linux/omniagent-ide_2.0.0_amd64.deb)
 ./linux/build_deb.sh
 
-# Install via dpkg (or double-click the .deb in your file manager)
-sudo dpkg -i linux/omniagent-ide_2.0.0_amd64.deb
+# Install via apt/dpkg (or double-click the .deb in your file manager)
+sudo apt install ./linux/omniagent-ide_2.0.0_amd64.deb
 ```
 
 Installing the `.deb` deploys the application into `/opt/omniagent-ide`, sets up `/usr/bin/omniagent`, registers the **Application Menu** entry, creates an executable **Desktop shortcut** (`OmniAgent_IDE.desktop`), and keeps user data isolated in `~/.local/share/OmniAgent_IDE`. Once installed, you can safely delete the extracted archive folder.
@@ -134,7 +149,7 @@ python3 main.py --test
 
 ```text
 OmniAgent_İDE/
-├── assets/         # Official vector & raster icons (SVG, PNG, ICO)
+├── assets/         # Official vector & raster icons (SVG, PNG, ICO) and README screenshots
 ├── core/           # Agent engine, 10 providers, MCP client/manager, catalog, hardware, key detector, factory reset
 ├── linux/          # Smart Linux launcher (OmniAgent_IDE.sh) & standalone .deb builder (build_deb.sh)
 ├── modelfiles/     # Unified parametric Ollama Modelfile template (omni_base.Modelfile)

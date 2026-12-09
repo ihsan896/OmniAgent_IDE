@@ -99,7 +99,7 @@ class ChatPanel(QWidget):
         
         # Canlı Düşünme Göstergesi (Live Timer)
         from PySide6.QtWidgets import QLabel
-        self.lbl_thinking = QLabel("OmniAgent_İDE düşünüyor...")
+        self.lbl_thinking = QLabel(t("thinking_default"))
         self.lbl_thinking.setStyleSheet("color: #4EC9B0; font-style: italic; font-size: 13px; font-weight: bold; margin-bottom: 2px;")
         self.lbl_thinking.hide()
         layout.addWidget(self.lbl_thinking)

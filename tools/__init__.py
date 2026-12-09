@@ -356,40 +356,62 @@ def browser_analyze(url: str, query: str) -> dict:
 
 
 def _get_ocr_engine():
-    """RapidOCR motorunu modül seviyesinde tekil (lazy singleton) olarak önbelleğe alır."""
+    """Caches RapidOCR engine as a module-level lazy singleton (rapidocr_onnxruntime -> rapidocr fallback)."""
     global _OCR_ENGINE
     if _OCR_ENGINE is None:
         with _OCR_LOCK:
             if _OCR_ENGINE is None:
-                from rapidocr_onnxruntime import RapidOCR
+                try:
+                    from rapidocr_onnxruntime import RapidOCR
+                except ImportError:
+                    from rapidocr import RapidOCR
                 _OCR_ENGINE = RapidOCR()
     return _OCR_ENGINE
 
 
 def ocr_image(image_path: str) -> Dict[str, Any]:
-    """RapidOCR kütüphanesini (önbellekli singleton) kullanarak görsel dosyalarından metin ayıklar."""
+    """Extracts text from image files using the cached RapidOCR singleton (supports both rapidocr_onnxruntime and rapidocr)."""
     try:
         path = _resolve_path(image_path)
         if not path.exists():
-            return {"success": False, "error": f"Görsel dosyası bulunamadı: {image_path}"}
+            return {"success": False, "error": f"Image file not found: {image_path}"}
 
         ocr = _get_ocr_engine()
-        result, _ = ocr(str(path.resolve()))
+        raw = ocr(str(path.resolve()))
+        lines: List[str] = []
 
-        if result:
-            text = "\n".join([line[1] for line in result])
+        if hasattr(raw, "txts") and raw.txts:
+            lines = [str(item) for item in raw.txts if item]
+        elif isinstance(raw, tuple) and len(raw) >= 1 and raw[0]:
+            for item in raw[0]:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    lines.append(str(item[1]))
+                elif item:
+                    lines.append(str(item))
+        elif isinstance(raw, list):
+            for item in raw:
+                if isinstance(item, (list, tuple)) and len(item) >= 2:
+                    lines.append(str(item[1]))
+                elif item:
+                    lines.append(str(item))
+
+        if lines:
+            text = "\n".join(lines)
             return {
                 "success": True,
                 "path": str(path.resolve()),
                 "text": text,
-                "lines": len(result)
+                "lines": len(lines)
             }
         else:
-            return {"success": False, "error": "Görselde okunabilir metin tespit edilemedi."}
+            return {"success": False, "error": "No readable text detected in the image."}
     except ImportError:
-        return {"success": False, "error": "rapidocr-onnxruntime kütüphanesi kurulu değil."}
+        return {
+            "success": False,
+            "error": "Optional OCR library not installed (install 'rapidocr-onnxruntime' or 'rapidocr onnxruntime')."
+        }
     except Exception as e:
-        return {"success": False, "error": f"OCR işlemi hatası: {str(e)}"}
+        return {"success": False, "error": f"OCR processing error: {str(e)}"}
 
 
 # ============================================================================

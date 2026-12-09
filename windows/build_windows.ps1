@@ -11,13 +11,12 @@ $WinDir   = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = (Resolve-Path (Join-Path $WinDir "..")).Path
 Set-Location $RepoRoot
 
-$OmniAgentDeps = @(
+$OmniAgentCoreDeps = @(
     "PySide6>=6.5.0",
     "ollama>=0.4.0",
     "requests>=2.31.0",
     "beautifulsoup4>=4.12.0",
     "duckduckgo-search>=6.0.0",
-    "rapidocr-onnxruntime>=1.3.0",
     "psutil>=5.9.0",
     "Pygments>=2.17.0",
     "tenacity>=8.2.0",
@@ -36,9 +35,26 @@ if (-not (Test-Path $VenvPy)) {
     python -m venv (Join-Path $RepoRoot "venv")
 }
 
-Write-Host "[2/4] Installing embedded Python dependencies and PyInstaller..." -ForegroundColor Yellow
+Write-Host "[2/4] Installing mandatory core Python dependencies and PyInstaller..." -ForegroundColor Yellow
 & $VenvPy -m pip install --upgrade pip --quiet
-& $VenvPy -m pip install @OmniAgentDeps --quiet
+& $VenvPy -m pip install @OmniAgentCoreDeps --quiet
+
+Write-Host "[2b/4] Installing optional OCR engine (non-fatal on Python 3.13)..." -ForegroundColor Yellow
+$PrevPref = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $VenvPy -m pip install "rapidocr-onnxruntime>=1.3.0" --quiet 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        & $VenvPy -m pip install rapidocr onnxruntime --quiet 2>$null
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[WARN] Optional OCR package skipped (Python 3.13 compatibility; IDE builds normally)." -ForegroundColor Yellow
+    }
+} catch {
+    Write-Host "[WARN] Optional OCR package skipped: $_" -ForegroundColor Yellow
+} finally {
+    $ErrorActionPreference = $PrevPref
+}
 
 Write-Host "[3/4] Building standalone OmniAgent_IDE.exe (--uac-admin, embedded icon)..." -ForegroundColor Yellow
 & $VenvPy -m PyInstaller --noconfirm --clean `

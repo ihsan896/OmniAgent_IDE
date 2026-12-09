@@ -1116,7 +1116,8 @@ KULLANILABİLİR ARAÇLAR:
             iteration += 1
 
             if self.status_callback:
-                self.status_callback(f"🧠 Düşünülüyor (İterasyon {iteration}/{current_max_iterations})...")
+                from core.i18n import t as _t
+                self.status_callback(_t("status_thinking_iter", iter=iteration, max_iter=current_max_iterations))
 
             try:
                 # Sistem Promptu ve Konuşma Geçmişini Birleştir (anlık kopya ile thread-safe)
@@ -1147,7 +1148,8 @@ KULLANILABİLİR ARAÇLAR:
                     parameters = tool_call.get("parameters", {})
 
                     if self.status_callback:
-                        self.status_callback(f"🛠️ Araç Çalıştırılıyor: {tool_name}...")
+                        from core.i18n import t as _t
+                        self.status_callback(_t("status_running_tool", tool=tool_name))
 
                     print(f"[ReAct] Araç Çağrısı: {tool_name} | Parametreler: {parameters}")
                     tool_result = self._execute_tool(tool_name, parameters, cancel_event=cancel_event)
@@ -1185,7 +1187,8 @@ KULLANILABİLİR ARAÇLAR:
                         ):
                             return "İşlem kullanıcı tarafından iptal edildi."
                         if self.status_callback:
-                            self.status_callback("📝 Son yanıt hazırlanıyor...")
+                            from core.i18n import t as _t
+                            self.status_callback(_t("status_finalizing"))
                         with self._state_lock:
                             if self._is_chat_aborted(cancel_event, expected_chat_id):
                                 return "İşlem kullanıcı tarafından iptal edildi."

@@ -20,13 +20,12 @@ else
     DATA_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/OmniAgent_IDE"
 fi
 
-OMNIAGENT_DEPS=(
+OMNIAGENT_CORE_DEPS=(
     "PySide6>=6.5.0"
     "ollama>=0.4.0"
     "requests>=2.31.0"
     "beautifulsoup4>=4.12.0"
     "duckduckgo-search>=6.0.0"
-    "rapidocr-onnxruntime>=1.3.0"
     "psutil>=5.9.0"
     "Pygments>=2.17.0"
     "tenacity>=8.2.0"
@@ -76,14 +75,18 @@ else
     VENV_PY="$DATA_ROOT/venv/bin/python"
 fi
 
-if ! "$VENV_PY" -c "import PySide6, ollama, requests, bs4, duckduckgo_search, rapidocr_onnxruntime, psutil, pygments, tenacity, openai; from google import genai" &> /dev/null; then
-    echo -e "Installing missing Python dependencies..."
-    "$VENV_PY" -m pip install "${OMNIAGENT_DEPS[@]}" --quiet || {
-        echo -e "${RED}[ERR_PY_ENV] Could not install dependencies. Check your internet connection.${NC}"
+if ! "$VENV_PY" -c "import PySide6, ollama, requests, bs4, duckduckgo_search, psutil, pygments, tenacity, openai; from google import genai" &> /dev/null; then
+    echo -e "Installing mandatory Python core dependencies..."
+    "$VENV_PY" -m pip install "${OMNIAGENT_CORE_DEPS[@]}" --quiet || {
+        echo -e "${RED}[ERR_PY_ENV] Could not install core dependencies. Check your internet connection.${NC}"
         pause_exit 1
     }
+    echo -e "Installing optional OCR engine (non-fatal on Python 3.13)..."
+    "$VENV_PY" -m pip install "rapidocr-onnxruntime>=1.3.0" --quiet 2>/dev/null || \
+        "$VENV_PY" -m pip install rapidocr onnxruntime --quiet 2>/dev/null || \
+        echo -e "${YELLOW}[WARN] Optional OCR package skipped (Python 3.13 compatibility; IDE runs normally).${NC}"
 else
-    echo -e "${GREEN}- Python dependencies ready (offline compatible).${NC}"
+    echo -e "${GREEN}- Python core dependencies ready (offline compatible).${NC}"
 fi
 echo -e "${GREEN}[OK] Python environment ready.\n${NC}"
 
