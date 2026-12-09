@@ -5,19 +5,6 @@
 Designed to operate without artificial guardrails or preachy refusals, OmniAgent_İDE attaches directly to **any project folder on your host PC** to read, patch, run terminal commands, inspect process memory, and connect external MCP servers — while keeping all IDE runtime state (`cache/`, `logs/`, API keys, chats, and settings) strictly isolated from your target codebase.
 
 ---
-
-## Screenshots
-
-### Main IDE Workspace
-*Isolated host PC project tree, multi-provider selector, `Turbo` / `Full Ask` / `Read-Only` execution modes, live context/RAM bar, and quick shortcuts (`Web`, `Rev-Eng`, `OCR`, `GitHub`).*
-
-![OmniAgent_İDE Main Workspace](assets/screenshots/ide_workspace.png)
-
-### Full-Screen Welcome Setup (OOBE)
-| Step 1 — Personalization, Live Themes & Fonts | Step 3 — Cloud, Local (Ollama) or Hybrid Engine |
-|---|---|
-| ![Welcome Setup Screen](assets/screenshots/oobe_welcome.png) | ![Choose Your AI Engine Screen](assets/screenshots/oobe_ai_engine.png) |
-
 ---
 
 ## Key Features
@@ -33,14 +20,16 @@ Designed to operate without artificial guardrails or preachy refusals, OmniAgent
   - Single unified `modelfiles/omni_base.Modelfile` preserves each local model's native chat/thinking `TEMPLATE` while avoiding duplicate system-prompt token overhead.
 - **Auto-Detecting `+ Add Key` & Persistent `Model Memory` (`Ctrl+Shift+K`):**
   - Paste any API key (plus an optional custom Base URL): OmniAgent_İDE automatically detects the provider from key prefixes (`sk-or-v1-`, `gsk_`, `AIza`, `sk-ant-`, `xai-`, `sk-proj-`, `sk-`) and live `/models` probing, fetches current models, and lets you configure per-model **Context Window (`num_ctx`)** and persistent **Model Memory** (`[PERSISTENT MODEL MEMORY]`) remembered across chats.
+
 - **Full-Screen Welcome Setup (OOBE) & Factory Reset:**
-  - Windows 11-inspired 3-step full-screen onboarding (`English` default with instant `Türkçe` toggle):
+
     1. **Welcome** — Name, language, 4 live theme cards (`Dark Obsidian`, `Midnight Cyber`, `Nord Slate`, `Light Clean`), and UI/Code fonts.
     2. **System information read...** — Live background RAM, CPU (`AVX2`/`NEON`), GPU, and VRAM scan with automatic `num_ctx`, `num_gpu`, and `num_thread` optimization.
     3. **Choose Your AI Engine** — Pick **Cloud Models**, **Local Models (Ollama)**, or **Both (Hybrid)** (with *Skip for now*).
   - Built-in soft reset (`--reset-onboarding`, preserves keys & chats) and full factory reset (`--factory-reset`, optional `chmod 600` `keys.json.bak` backup).
 - **Hardware-Aware Local Model Recommender & 2025–2026 Catalog (`Ctrl+H`, `Ctrl+M`):**
   - Scans RAM, CPU SIMD flags, and NVIDIA/AMD/Intel/Apple/WMI GPUs; scores local models using **MoE total parameter weights** + target `num_ctx` **KV-Cache** memory (`Optimal (GPU)`, `Compatible (Hybrid/CPU)`, `Borderline`, `Insufficient`).
+
   - One-click `ollama pull` + unified Modelfile build + activation, plus automatic fallback to local Ollama when no cloud API keys are configured.
 - **Universal MCP Client Engine (`stdio` & `HTTP-SSE`, `Ctrl+K`):**
   - JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) with 64 KB+ full-frame reading, `cancel_event` cancellation, per-tool permissions (`auto` / `read_only` / `mutating` / `disabled`), `num_ctx`-aware prompt budgeting, and clean subprocess shutdown.
