@@ -1,0 +1,32 @@
+# Python & Virtual Environments
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Native Packaging & Build Artifacts
+linux/*.deb
+windows/*.exe
+windows/build/
+windows/dist/
+dist/
+build/
+*.deb
+*.exe
+*.msi
+*.AppImage
+*.dmg
+
+# Runtime Data, Secrets & Logs
+cache/
+logs/
+*.log
+.env
+*.bak
+
+# OS / Editor Artifacts
+.DS_Store
+Thumbs.db
