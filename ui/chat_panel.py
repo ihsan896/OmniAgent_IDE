@@ -2,7 +2,8 @@ import html as html_lib
 import re
 from typing import Any, Dict, Optional
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QTextBrowser, 
-                               QTextEdit, QPushButton, QHBoxLayout)
+                               QTextEdit, QPlainTextEdit, QPushButton, QHBoxLayout)
+from PySide6.QtGui import QTextCursor
 from PySide6.QtCore import Signal, Qt
 
 from core.i18n import t
@@ -10,6 +11,7 @@ from ui.theme_manager import get_theme
 
 class ChatPanel(QWidget):
     send_requested = Signal(str)
+    stop_requested = Signal()
     refresh_requested = Signal()
 
     def __init__(self):
@@ -20,6 +22,8 @@ class ChatPanel(QWidget):
         self._code_font_family: str = "Consolas"
         self._code_font_size: int = 12
         self._user_name: str = ""
+        self._busy: bool = False
+        self._stream_phase: str = ""
         self.init_ui()
 
     def get_user_display_name(self) -> str:
@@ -48,6 +52,18 @@ class ChatPanel(QWidget):
             f"color: {p['assistant_color']}; font-style: italic; font-size: {max(11, self._ui_font_size - 1)}px; "
             f"font-weight: bold; margin-bottom: 2px;"
         )
+        if hasattr(self, "stream_preview"):
+            self.stream_preview.setStyleSheet(f"""
+                QPlainTextEdit {{
+                    background-color: {p['bg_code']};
+                    color: {p['text_primary']};
+                    border: 1px solid {p['border']};
+                    border-radius: 6px;
+                    padding: 6px;
+                    font-family: "{self._code_font_family}", Consolas, monospace;
+                    font-size: {max(10, self._code_font_size - 1)}px;
+                }}
+            """)
         self.input_box.setPlaceholderText(t("input_placeholder"))
         self.input_box.setStyleSheet(f"""
             QTextEdit {{
@@ -61,6 +77,8 @@ class ChatPanel(QWidget):
             }}
         """)
         self.btn_send.setText(t("btn_send"))
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setText(t("btn_stop"))
         self.btn_send.setStyleSheet(f"""
             QPushButton {{
                 background-color: {p['accent']};
@@ -77,6 +95,24 @@ class ChatPanel(QWidget):
                 color: {p['text_muted']};
             }}
         """)
+        if hasattr(self, "btn_stop"):
+            self.btn_stop.setText(t("btn_stop"))
+            self.btn_stop.setStyleSheet(f"""
+                QPushButton {{
+                    background-color: #C62828;
+                    color: #FFFFFF;
+                    border-radius: 5px;
+                    font-weight: bold;
+                    font-size: {max(11, self._ui_font_size - 1)}px;
+                }}
+                QPushButton:hover {{
+                    background-color: #E53935;
+                }}
+                QPushButton:disabled {{
+                    background-color: {p['bg_button']};
+                    color: {p['text_muted']};
+                }}
+            """)
 
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -96,7 +132,18 @@ class ChatPanel(QWidget):
             }
         """)
         layout.addWidget(self.browser, stretch=4)
-        
+
+        # Live token streaming preview (hidden when idle, cleared on finish/stop)
+        self.stream_preview = QPlainTextEdit()
+        self.stream_preview.setReadOnly(True)
+        self.stream_preview.setMaximumHeight(160)
+        self.stream_preview.setStyleSheet(
+            "QPlainTextEdit { background-color: #1B1E23; color: #D4D4D4; border: 1px solid #3C3C3C; "
+            "border-radius: 6px; padding: 6px; font-family: Consolas, monospace; font-size: 12px; }"
+        )
+        self.stream_preview.hide()
+        layout.addWidget(self.stream_preview)
+
         # Canlı Düşünme Göstergesi (Live Timer)
         from PySide6.QtWidgets import QLabel
         self.lbl_thinking = QLabel(t("thinking_default"))
@@ -108,7 +155,7 @@ class ChatPanel(QWidget):
         input_layout = QHBoxLayout()
         self.input_box = QTextEdit()
         self.input_box.setFixedHeight(50)
-        self.input_box.setPlaceholderText("Mesajınızı yazın... (Göndermek için Enter, Alt satır için Shift+Enter)")
+        self.input_box.setPlaceholderText(t("input_placeholder"))
         self.input_box.setStyleSheet("""
             QTextEdit {
                 background-color: #2F3336;
@@ -122,7 +169,7 @@ class ChatPanel(QWidget):
         self.input_box.installEventFilter(self)
         input_layout.addWidget(self.input_box)
         
-        self.btn_send = QPushButton("Gönder")
+        self.btn_send = QPushButton(t("btn_send"))
         self.btn_send.setFixedHeight(50)
         self.btn_send.setFixedWidth(80)
         self.btn_send.setStyleSheet("""
@@ -143,10 +190,81 @@ class ChatPanel(QWidget):
         """)
         self.btn_send.clicked.connect(self.send_message)
         input_layout.addWidget(self.btn_send)
-        
+
+        self.btn_stop = QPushButton(t("btn_stop"))
+        self.btn_stop.setFixedHeight(50)
+        self.btn_stop.setFixedWidth(80)
+        self.btn_stop.setStyleSheet("""
+            QPushButton {
+                background-color: #C62828;
+                color: white;
+                border-radius: 5px;
+                font-weight: bold;
+                font-size: 13px;
+            }
+            QPushButton:hover {
+                background-color: #E53935;
+            }
+            QPushButton:disabled {
+                background-color: #4D4D4D;
+                color: #888888;
+            }
+        """)
+        self.btn_stop.clicked.connect(self.stop_requested.emit)
+        self.btn_stop.hide()
+        input_layout.addWidget(self.btn_stop)
+
         layout.addLayout(input_layout)
 
+    def begin_stream(self):
+        self._stream_phase = ""
+        self.stream_preview.clear()
+        self.stream_preview.show()
+
+    def append_stream_delta(self, kind: str, delta: str):
+        if not delta:
+            return
+        if not self.stream_preview.isVisible():
+            self.stream_preview.show()
+        cursor = self.stream_preview.textCursor()
+        cursor.movePosition(QTextCursor.End)
+        if kind == "thinking_delta":
+            if self._stream_phase != "thinking":
+                prefix = "\n\n[thinking]\n" if self.stream_preview.toPlainText() else "[thinking]\n"
+                cursor.insertText(prefix)
+                self._stream_phase = "thinking"
+        elif kind == "text_delta":
+            if self._stream_phase == "thinking":
+                cursor.insertText("\n\n─── [answer] ───\n")
+            self._stream_phase = "text"
+        cursor.insertText(str(delta))
+        self.stream_preview.setTextCursor(cursor)
+        self.stream_preview.ensureCursorVisible()
+
+    def end_stream(self):
+        self._stream_phase = ""
+        self.stream_preview.clear()
+        self.stream_preview.hide()
+
+    def set_busy(self, busy: bool):
+        """Toggles between active Send button and active Stop button while a request runs."""
+        self._busy = bool(busy)
+        if self._busy:
+            self.btn_send.setEnabled(False)
+            self.btn_send.hide()
+            self.btn_stop.setEnabled(True)
+            self.btn_stop.show()
+            self.begin_stream()
+        else:
+            self.end_stream()
+            self.btn_stop.setEnabled(False)
+            self.btn_stop.hide()
+            self.btn_send.setEnabled(True)
+            self.btn_send.show()
+
     def send_message(self):
+        if self._busy:
+            return
         text = self.input_box.toPlainText().strip()
         if text:
             self.append_message(self.get_user_display_name(), text, is_user=True)
@@ -183,11 +301,15 @@ class ChatPanel(QWidget):
                 else:
                     self.expanded_thoughts.add(msg_id)
                 self.refresh_requested.emit()
-            except:
+            except Exception:
                 pass
         else:
+            from urllib.parse import urlparse
             import webbrowser
-            webbrowser.open(url_str)
+
+            parsed = urlparse(url_str)
+            if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+                webbrowser.open(url_str)
 
     def append_markdown(self, sender: str, text: str, msg_id: int = -1):
         if not hasattr(self, 'expanded_thoughts'):
@@ -253,46 +375,53 @@ class ChatPanel(QWidget):
         except ImportError:
             has_pygments = False
 
-        # Metni kod blokları ve normal metin olarak ayır
-        parts = re.split(r'(```.*?\n.*?```)', text, flags=re.DOTALL)
-
+        # Split text on dynamic backtick fences (``` or ````+ matching opening length)
+        fence_re = re.compile(r'(?P<fence>`{3,})(?P<lang>[^\n]*)\n(?P<code>.*?)\n?(?P=fence)', re.DOTALL)
         formatted_text = ""
-        for part in parts:
-            if part.startswith("```") and part.endswith("```"):
-                match = re.match(r'```(.*?)\n(.*)```', part, re.DOTALL)
-                if match:
-                    lang = match.group(1).strip()
-                    safe_lang = html_lib.escape(lang or "code")
-                    code = match.group(2).strip()
-
-                    if has_pygments:
-                        try:
-                            if lang:
-                                lexer = get_lexer_by_name(lang, stripall=True)
-                            else:
-                                lexer = guess_lexer(code)
-                        except Exception:
-                            from pygments.lexers import get_lexer_by_name
-                            lexer = get_lexer_by_name("text", stripall=True)
-
-                        pyg_style = p.get("pygments_style", "monokai")
-                        try:
-                            formatter = HtmlFormatter(style=pyg_style, noclasses=True)
-                        except Exception:
-                            formatter = HtmlFormatter(style="monokai", noclasses=True)
-                        highlighted_code = highlight(code, lexer, formatter)
-
-                        header = f'<div style="background-color: {p["bg_code_header"]}; padding: 4px 10px; font-size: 11px; color: {p["text_muted"]}; border-bottom: 1px solid {p["border"]}; {code_font_css}">{safe_lang}</div>'
-                        formatted_text += f'<div style="background-color: {p["bg_code"]}; border: 1px solid {p["border"]}; border-radius: 4px; margin: 15px 0;">{header}<div style="padding: 10px; overflow-x: auto; {code_font_css}">{highlighted_code}</div></div>'
-                    else:
-                        code_html = html_lib.escape(code)
-                        formatted_text += f'<div style="background-color: {p["bg_code"]}; border: 1px solid {p["border"]}; padding: 10px; border-radius: 5px; margin: 15px 0;"><pre style="color: {p["text_primary"]}; {code_font_css}">{code_html}</pre></div>'
-            else:
-                normal_text = html_lib.escape(part)
-                normal_text = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', normal_text)
-                normal_text = re.sub(r'\*(.*?)\*', r'<i>\1</i>', normal_text)
+        cursor = 0
+        for m in list(fence_re.finditer(text)) + [None]:
+            plain_chunk = text[cursor:m.start()] if m is not None else text[cursor:]
+            if plain_chunk:
+                normal_text = html_lib.escape(plain_chunk)
+                # Preserve inline code spans safely before bold/italic transforms
+                code_spans = []
+                def _stash_code(cm):
+                    idx_c = len(code_spans)
+                    code_spans.append(
+                        f'<code style="background-color:{p["bg_code"]}; padding:1px 4px; border-radius:3px; {code_font_css}">{cm.group(1)}</code>'
+                    )
+                    return f"\x00CODE{idx_c}\x00"
+                normal_text = re.sub(r'`([^`\n]+)`', _stash_code, normal_text)
+                normal_text = re.sub(r'\*\*([^\s*](?:.*?[^\s*])?)\*\*', r'<b>\1</b>', normal_text)
+                # Word-boundary-safe italic regex so *args, **kwargs, and C pointers stay intact
+                normal_text = re.sub(r'(?<![\w*])\*([^\s*](?:[^*\n]*?[^\s*])?)\*(?![\w*])', r'<i>\1</i>', normal_text)
+                for idx_c, span_html in enumerate(code_spans):
+                    normal_text = normal_text.replace(f"\x00CODE{idx_c}\x00", span_html)
                 normal_text = normal_text.replace("\n", "<br/>")
                 formatted_text += normal_text
+
+            if m is not None:
+                lang = m.group("lang").strip()
+                safe_lang = html_lib.escape(lang or "code")
+                code = m.group("code").strip("\r\n")
+                if has_pygments:
+                    try:
+                        lexer = get_lexer_by_name(lang, stripall=True) if lang else guess_lexer(code)
+                    except Exception:
+                        from pygments.lexers import get_lexer_by_name
+                        lexer = get_lexer_by_name("text", stripall=True)
+                    pyg_style = p.get("pygments_style", "monokai")
+                    try:
+                        formatter = HtmlFormatter(style=pyg_style, noclasses=True)
+                    except Exception:
+                        formatter = HtmlFormatter(style="monokai", noclasses=True)
+                    highlighted_code = highlight(code, lexer, formatter)
+                    header = f'<div style="background-color: {p["bg_code_header"]}; padding: 4px 10px; font-size: 11px; color: {p["text_muted"]}; border-bottom: 1px solid {p["border"]}; {code_font_css}">{safe_lang}</div>'
+                    formatted_text += f'<div style="background-color: {p["bg_code"]}; border: 1px solid {p["border"]}; border-radius: 4px; margin: 15px 0;">{header}<div style="padding: 10px; overflow-x: auto; {code_font_css}">{highlighted_code}</div></div>'
+                else:
+                    code_html = html_lib.escape(code)
+                    formatted_text += f'<div style="background-color: {p["bg_code"]}; border: 1px solid {p["border"]}; padding: 10px; border-radius: 5px; margin: 15px 0;"><pre style="color: {p["text_primary"]}; {code_font_css}">{code_html}</pre></div>'
+                cursor = m.end()
 
         safe_sender = html_lib.escape(str(sender))
         html = f'<div style="margin-bottom: 15px;">'
@@ -305,6 +434,11 @@ class ChatPanel(QWidget):
         self.browser.append(html)
         self.scroll_to_bottom()
 
+    def reset_view_state(self):
+        """Clears per-chat UI state (such as expanded <thinking> panels) on chat switch."""
+        if hasattr(self, "expanded_thoughts"):
+            self.expanded_thoughts.clear()
+
     def scroll_to_bottom(self):
         scroll_bar = self.browser.verticalScrollBar()
         scroll_bar.setValue(scroll_bar.maximum())
@@ -315,6 +449,7 @@ class ChatPanel(QWidget):
                 if event.modifiers() & Qt.ShiftModifier:
                     return False # QTextEdit standart newline eklesin
                 else:
-                    self.send_message()
+                    if not self._busy:
+                        self.send_message()
                     return True # Olayı tüket, yeni satır eklenmesin
         return super().eventFilter(obj, event)

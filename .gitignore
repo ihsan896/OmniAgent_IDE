@@ -21,8 +21,13 @@ build/
 *.dmg
 
 # Runtime Data, Secrets & Logs
+addons/
+blueprints/
 cache/
+checkpoints/
+loglar/
 logs/
+skills/
 *.log
 .env
 *.bak

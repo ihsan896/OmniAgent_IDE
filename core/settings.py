@@ -8,11 +8,11 @@ Tanım:
 """
 
 import json
-import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from core.atomic_io import atomic_write_json
 from core.paths import CACHE_DIR
 
 SETTINGS_FILE = CACHE_DIR / "settings.json"
@@ -20,6 +20,8 @@ SETTINGS_FILE = CACHE_DIR / "settings.json"
 VALID_LANGUAGES = ("EN", "TR")
 VALID_THEMES = ("dark_obsidian", "midnight_cyber", "nord_slate", "light_clean")
 VALID_AI_PREFERENCES = ("cloud", "local", "hybrid")
+VALID_EFFORTS = ("Low", "Medium", "High", "Max")
+VALID_EXECUTION_MODES = ("Turbo", "Full Ask", "Read-Only")
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     "user_name": "",
@@ -31,6 +33,9 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "code_font_size": 12,
     "onboarding_completed": False,
     "ai_preference": "hybrid",
+    "default_effort": "Medium",
+    "default_execution_mode": "Turbo",
+    "auto_verify_enabled": False,
     "auto_tuned_hardware": {
         "num_ctx": 8192,
         "num_gpu": -1,
@@ -76,6 +81,15 @@ def _normalize_settings(raw: Dict[str, Any]) -> Dict[str, Any]:
     if ai_pref not in VALID_AI_PREFERENCES:
         ai_pref = "hybrid"
 
+    eff_raw = str(merged.get("default_effort", "Medium") or "Medium").strip().capitalize()
+    default_effort = eff_raw if eff_raw in VALID_EFFORTS else "Medium"
+
+    mode_raw = str(merged.get("default_execution_mode", "Turbo") or "Turbo").strip()
+    mode_map = {"turbo": "Turbo", "full ask": "Full Ask", "read-only": "Read-Only", "readonly": "Read-Only"}
+    default_execution_mode = mode_map.get(mode_raw.lower(), "Turbo")
+
+    auto_verify_enabled = bool(merged.get("auto_verify_enabled", False))
+
     hw_raw = merged.get("auto_tuned_hardware")
     if not isinstance(hw_raw, dict):
         hw_raw = {}
@@ -102,6 +116,9 @@ def _normalize_settings(raw: Dict[str, Any]) -> Dict[str, Any]:
         "code_font_size": code_font_size,
         "onboarding_completed": onboarding_completed,
         "ai_preference": ai_pref,
+        "default_effort": default_effort,
+        "default_execution_mode": default_execution_mode,
+        "auto_verify_enabled": auto_verify_enabled,
         "auto_tuned_hardware": {
             "num_ctx": hw_ctx,
             "num_gpu": hw_gpu,
@@ -136,11 +153,7 @@ class SettingsManager:
             return dict(self._data)
 
     def _save_locked(self) -> None:
-        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.settings_path.with_suffix(".json.tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(self._data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, self.settings_path)
+        atomic_write_json(self.settings_path, self._data, mode=0o600)
 
     def get_all(self) -> Dict[str, Any]:
         with self._lock:

@@ -9,7 +9,6 @@ Akış:
   seçim kartlarıyla + Add Key veya Donanım Bazlı Lokal Model Önerici'ye yönlendirir ("Skip for now" destekli).
 """
 
-import os
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, Qt, QThread, Signal
@@ -40,35 +39,8 @@ from core.model_registry import ModelRegistry
 from core.settings import SettingsManager
 from ui.add_key_dialog import AddKeyDialog
 from ui.hardware_recommender_dialog import HardwareRecommenderDialog
-from ui.theme_manager import THEMES, build_app_qss, get_theme
-
-_RETIRED_OOBE_WORKERS: List[QThread] = []
-
-
-def _retire_oobe_worker(worker: Optional[QThread]) -> None:
-    if worker is None:
-        return
-    try:
-        worker.setParent(None)
-    except Exception:
-        pass
-    if worker not in _RETIRED_OOBE_WORKERS:
-        _RETIRED_OOBE_WORKERS.append(worker)
-
-    def _cleanup(w=worker):
-        if w in _RETIRED_OOBE_WORKERS:
-            _RETIRED_OOBE_WORKERS.remove(w)
-        try:
-            w.deleteLater()
-        except Exception:
-            pass
-
-    try:
-        worker.finished.connect(_cleanup)
-    except Exception:
-        pass
-    if not worker.isRunning():
-        _cleanup()
+from ui.theme_manager import THEMES, build_app_qss, configure_dialog_window, get_theme
+from ui.worker_utils import shutdown_worker
 
 
 def compute_auto_tuned_hardware(profile: HardwareProfile) -> Dict[str, Any]:
@@ -123,7 +95,7 @@ class OOBEWizard(QDialog):
         settings_manager: SettingsManager,
         model_registry: Optional[ModelRegistry] = None,
         catalog_manager: Optional[CatalogManager] = None,
-        fullscreen: bool = True,
+        fullscreen: bool = False,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -138,19 +110,15 @@ class OOBEWizard(QDialog):
         self._auto_tuned: Dict[str, Any] = dict(self._initial.get("auto_tuned_hardware") or {"num_ctx": 8192, "num_gpu": -1, "num_thread": 4})
         self._scan_worker: Optional[HardwareScanWorker] = None
         self._fade_anim: Optional[QPropertyAnimation] = None
+        self._oobe_persisted: bool = False
 
-        self.setWindowFlags(self.windowFlags() | Qt.Window)
         self.setModal(True)
         self.resize(960, 680)
+        configure_dialog_window(self, min_width=640, min_height=480)
 
         self._init_ui()
         self._load_initial_values()
         self._refresh_texts_and_theme()
-
-        # Gerçek GUI ortamında tam ekran aç (offscreen testlerde pencere boyutunda kalır)
-        is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
-        if fullscreen and not is_offscreen:
-            self.showFullScreen()
 
     def _init_ui(self):
         outer = QVBoxLayout(self)
@@ -183,7 +151,7 @@ class OOBEWizard(QDialog):
 
         self.card_frame = QFrame()
         self.card_frame.setObjectName("oobeCard")
-        self.card_frame.setMinimumWidth(680)
+        self.card_frame.setMinimumWidth(480)
         self.card_frame.setMaximumWidth(920)
         card_lay = QVBoxLayout(self.card_frame)
         card_lay.setContentsMargins(32, 28, 32, 24)
@@ -642,23 +610,31 @@ class OOBEWizard(QDialog):
             "auto_tuned_hardware": dict(self._auto_tuned),
         }
 
-    def _finish_oobe(self):
+    def _persist_onboarding_completed(self) -> Dict[str, Any]:
+        if self._oobe_persisted:
+            return self.settings_manager.get_all()
         saved = self.settings_manager.complete_onboarding(self._collect_payload())
+        self._oobe_persisted = True
         self.settings_saved.emit(saved)
+        return saved
+
+    def _finish_oobe(self):
+        self._persist_onboarding_completed()
         self.accept()
 
+    def reject(self):
+        self._persist_onboarding_completed()
+        super().reject()
+
     def closeEvent(self, event):
-        if self._scan_worker is not None:
-            sw = self._scan_worker
-            self._scan_worker = None
-            try:
-                sw.scanned.disconnect(self._on_hardware_scanned)
-            except Exception:
-                pass
-            if sw.isRunning():
-                sw.wait(1000)
-            if sw.isRunning():
-                _retire_oobe_worker(sw)
-            else:
-                sw.deleteLater()
+        self._persist_onboarding_completed()
+        sw = self._scan_worker
+        self._scan_worker = None
+        shutdown_worker(
+            sw,
+            disconnect_pairs=(
+                (sw.scanned, self._on_hardware_scanned),
+            ) if sw is not None else (),
+            wait_ms=1000,
+        )
         super().closeEvent(event)

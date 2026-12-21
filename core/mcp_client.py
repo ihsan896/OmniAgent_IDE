@@ -21,8 +21,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+from core.version import APP_NAME, __version__
+
 MCP_PROTOCOL_VERSION = "2025-03-26"
-MCP_CLIENT_INFO = {"name": "OmniAgent_IDE", "version": "4.0.0"}
+MCP_CLIENT_INFO = {"name": APP_NAME, "version": __version__}
 
 
 class MCPProtocolError(RuntimeError):
@@ -235,7 +237,10 @@ class StdioMCPClient(BaseMCPClient):
                 bufsize=0,
             )
         except FileNotFoundError as exc:
-            raise MCPProtocolError(f"MCP komutu bulunamadı: '{self.command}'") from exc
+            path_hint = os.environ.get("PATH", "")[:180]
+            raise MCPProtocolError(
+                f"MCP stdio binary not found in PATH: '{self.command}' (PATH={path_hint}...)"
+            ) from exc
         except Exception as exc:
             raise MCPProtocolError(f"MCP stdio süreci başlatılamadı: {exc}") from exc
 

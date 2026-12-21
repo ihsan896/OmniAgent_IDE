@@ -10,13 +10,17 @@ Tanım:
 """
 
 import datetime
-import os
-import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from core.atomic_io import atomic_write_bytes
 from core.paths import CACHE_DIR
 from core.settings import DEFAULT_SETTINGS, SettingsManager
+
+
+def _write_secret_backup(target: Path, data: bytes) -> None:
+    """Creates/replaces a backup file atomically with strict 0600 permissions (no TOCTOU window)."""
+    atomic_write_bytes(target, data, mode=0o600)
 
 
 def reset_onboarding(cache_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -62,13 +66,9 @@ def factory_reset(
             ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             backup_path = target_cache / f"keys.json.{ts}.bak"
             latest_backup = target_cache / "keys.json.bak"
-            shutil.copy2(keys_file, backup_path)
-            shutil.copy2(keys_file, latest_backup)
+            raw_bytes = keys_file.read_bytes()
             for bp in (backup_path, latest_backup):
-                try:
-                    os.chmod(bp, 0o600)
-                except OSError:
-                    pass
+                _write_secret_backup(bp, raw_bytes)
             backed_up_keys_path = str(latest_backup)
         try:
             keys_file.unlink()

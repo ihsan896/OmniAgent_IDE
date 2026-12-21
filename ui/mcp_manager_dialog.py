@@ -12,7 +12,7 @@ Sürüm: 1.0
 import json
 import shlex
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
@@ -44,35 +44,8 @@ from core.mcp_manager import (
     classify_mcp_tool_access,
     make_qualified_tool_name,
 )
-from ui.theme_manager import get_theme
-
-_RETIRED_MCP_WORKERS: List[QThread] = []
-
-
-def _retire_mcp_worker(worker: Optional[QThread]) -> None:
-    if worker is None:
-        return
-    try:
-        worker.setParent(None)
-    except Exception:
-        pass
-    if worker not in _RETIRED_MCP_WORKERS:
-        _RETIRED_MCP_WORKERS.append(worker)
-
-    def _cleanup(w=worker):
-        if w in _RETIRED_MCP_WORKERS:
-            _RETIRED_MCP_WORKERS.remove(w)
-        try:
-            w.deleteLater()
-        except Exception:
-            pass
-
-    try:
-        worker.finished.connect(_cleanup)
-    except Exception:
-        pass
-    if not worker.isRunning():
-        _cleanup()
+from ui.theme_manager import configure_dialog_window, get_theme
+from ui.worker_utils import shutdown_worker
 
 
 class MCPDiscoverWorker(QThread):
@@ -120,6 +93,7 @@ class MCPManagerDialog(QDialog):
 
         self.setWindowTitle(t("mcp_dialog_title"))
         self.resize(980, 640)
+        configure_dialog_window(self, min_width=600, min_height=420)
         self._apply_theme_styles()
         self._init_ui()
         self._load_servers_list()
@@ -254,7 +228,7 @@ class MCPManagerDialog(QDialog):
         form.addRow(t("mcp_lbl_args"), self.inp_args)
 
         self.inp_cwd = QLineEdit()
-        self.inp_cwd.setPlaceholderText("Opsiyonel: MCP betiğinin bulunduğu klasör (boşsa aktif workspace)")
+        self.inp_cwd.setPlaceholderText(t("mcp_ph_cwd"))
         form.addRow(t("mcp_lbl_cwd"), self.inp_cwd)
 
         self.inp_env = QLineEdit()
@@ -409,9 +383,9 @@ class MCPManagerDialog(QDialog):
         try:
             obj = json.loads(raw)
         except json.JSONDecodeError as exc:
-            raise ValueError(f"{label} geçerli JSON değil: {exc}") from exc
+            raise ValueError(t("mcp_err_json", label=label, error=exc)) from exc
         if not isinstance(obj, dict):
-            raise ValueError(f"{label} bir JSON nesnesi ({{...}}) olmalıdır.")
+            raise ValueError(t("mcp_err_json_obj", label=label))
         return {str(k): str(v) for k, v in obj.items()}
 
     def _collect_form_payload(self) -> Dict[str, Any]:
@@ -542,18 +516,14 @@ class MCPManagerDialog(QDialog):
             self.lbl_status.setText(t("mcp_discover_fail", error=res.get("error", "")))
 
     def closeEvent(self, event):
-        if self._discover_worker is not None:
-            dw = self._discover_worker
-            self._discover_worker = None
-            try:
-                dw.discovered.disconnect(self._on_discovered)
-            except Exception:
-                pass
-            if dw.isRunning():
-                dw.cancel()
-                dw.wait(1000)
-            if dw.isRunning():
-                _retire_mcp_worker(dw)
-            else:
-                dw.deleteLater()
+        dw = self._discover_worker
+        self._discover_worker = None
+        shutdown_worker(
+            dw,
+            disconnect_pairs=(
+                (dw.discovered, self._on_discovered),
+            ) if dw is not None else (),
+            cancel_fn=dw.cancel if dw is not None else None,
+            wait_ms=1000,
+        )
         super().closeEvent(event)

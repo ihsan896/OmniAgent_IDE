@@ -13,6 +13,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -249,6 +250,8 @@ class MCPManager:
         self.servers_path.parent.mkdir(parents=True, exist_ok=True)
         self._servers: List[Dict[str, Any]] = []
         self._clients: Dict[str, BaseMCPClient] = {}
+        self._discovery_errors: Dict[str, Tuple[float, str]] = {}
+        self._discovery_cooldown_sec: float = 30.0
         self.load()
 
     def load(self) -> List[Dict[str, Any]]:
@@ -306,6 +309,7 @@ class MCPManager:
             entry = _normalize_server_entry(payload)
             entry["slug"] = self._ensure_unique_slug_locked(entry["slug"])
             self._servers.append(entry)
+            self._discovery_errors.pop(entry["id"], None)
             self._save_locked()
             return json.loads(json.dumps(entry))
 
@@ -325,6 +329,7 @@ class MCPManager:
                     entry = _normalize_server_entry(merged)
                     entry["slug"] = self._ensure_unique_slug_locked(entry["slug"], exclude_id=server_id)
                     self._servers[idx] = entry
+                    self._discovery_errors.pop(server_id, None)
                     self._save_locked()
                     self._disconnect_locked(server_id)
                     return json.loads(json.dumps(entry))
@@ -335,6 +340,7 @@ class MCPManager:
             before = len(self._servers)
             self._servers = [s for s in self._servers if s["id"] != server_id]
             if len(self._servers) != before:
+                self._discovery_errors.pop(server_id, None)
                 self._disconnect_locked(server_id)
                 self._save_locked()
                 return True
@@ -419,7 +425,10 @@ class MCPManager:
             client = self._get_or_connect_client(server_id, cwd=cwd, cancel_event=cancel_event)
             raw_tools = client.list_tools(cancel_event=cancel_event)
         except (MCPProtocolError, MCPCancelledError, MCPTimeoutError, Exception) as exc:
-            return {"success": False, "error": str(exc)}
+            err_msg = str(exc)
+            with self._lock:
+                self._discovery_errors[server_id] = (time.monotonic(), err_msg)
+            return {"success": False, "server_id": server_id, "server_name": server["name"], "error": err_msg}
 
         normalized_tools: List[Dict[str, Any]] = []
         for tmeta in raw_tools:
@@ -434,6 +443,7 @@ class MCPManager:
             })
 
         with self._lock:
+            self._discovery_errors.pop(server_id, None)
             for s in self._servers:
                 if s["id"] == server_id:
                     s["tools_cache"] = normalized_tools
@@ -448,6 +458,52 @@ class MCPManager:
             "tools": normalized_tools,
             "count": len(normalized_tools),
         }
+
+    def ensure_discovered(
+        self,
+        cwd: Optional[str] = None,
+        cancel_event: Optional[threading.Event] = None,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Automatically discovers tools for enabled MCP servers whose tools_cache is empty.
+        Applies a 30s cooldown to failing servers (unless force=True) so broken servers do not stall turns.
+        """
+        now = time.monotonic()
+        pending: List[Dict[str, Any]] = []
+        with self._lock:
+            for s in self._servers:
+                if not s.get("enabled", True):
+                    continue
+                if s.get("tools_cache"):
+                    continue
+                sid = s["id"]
+                if not force and sid in self._discovery_errors:
+                    failed_at, _err = self._discovery_errors[sid]
+                    if (now - failed_at) < self._discovery_cooldown_sec:
+                        continue
+                pending.append(dict(s))
+
+        discovered: List[Dict[str, Any]] = []
+        errors: List[Dict[str, Any]] = []
+        for srv in pending:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            res = self.discover_server_tools(srv["id"], cwd=cwd, cancel_event=cancel_event)
+            if res.get("success"):
+                discovered.append({
+                    "server_id": srv["id"],
+                    "server_name": srv["name"],
+                    "count": res.get("count", 0),
+                })
+            else:
+                errors.append({
+                    "server_id": srv["id"],
+                    "server_name": srv["name"],
+                    "error": res.get("error", "Unknown discovery error"),
+                })
+
+        return {"discovered": discovered, "errors": errors}
 
     def get_active_tools(self, include_mutating: bool = True) -> List[Dict[str, Any]]:
         """Etkin tüm MCP sunucularındaki keşfedilmiş araçları ad alanlı (mcp__<server>__<tool>) döndürür."""
@@ -543,11 +599,46 @@ class MCPManager:
         cwd: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
+        if arguments is not None and not isinstance(arguments, dict):
+            return {
+                "success": False,
+                "error": f"Invalid MCP arguments for '{qualified_name}': expected JSON object/dict, got {type(arguments).__name__}.",
+            }
+        call_args = dict(arguments or {})
+
         desc = self.get_tool_descriptor(qualified_name)
+        if desc is None:
+            parsed = parse_qualified_tool_name(qualified_name)
+            if parsed is not None:
+                srv_slug, _raw_tool = parsed
+                candidate = None
+                with self._lock:
+                    for s in self._servers:
+                        if s.get("enabled", True) and s.get("slug") == srv_slug and not s.get("tools_cache"):
+                            candidate = dict(s)
+                            break
+                if candidate is not None:
+                    disc_res = self.discover_server_tools(candidate["id"], cwd=cwd, cancel_event=cancel_event)
+                    if not disc_res.get("success"):
+                        return {
+                            "success": False,
+                            "error": f"MCP auto-discovery failed for '{candidate['name']}': {disc_res.get('error', 'unknown error')}",
+                        }
+                    desc = self.get_tool_descriptor(qualified_name)
+
         if desc is None:
             return {
                 "success": False,
-                "error": f"Etkin MCP aracı bulunamadı: '{qualified_name}'",
+                "error": f"Active MCP tool not found: '{qualified_name}' (verify server is enabled and discovered).",
+            }
+
+        input_schema = desc.get("input_schema") if isinstance(desc.get("input_schema"), dict) else {}
+        required_fields = input_schema.get("required") if isinstance(input_schema.get("required"), list) else []
+        missing = [str(rf) for rf in required_fields if rf not in call_args]
+        if missing:
+            return {
+                "success": False,
+                "error": f"MCP tool '{qualified_name}' missing required argument(s): {', '.join(missing)}",
             }
 
         server_id = desc["server_id"]
@@ -556,7 +647,7 @@ class MCPManager:
             client = self._get_or_connect_client(server_id, cwd=cwd, cancel_event=cancel_event)
             result = client.call_tool(
                 raw_tool_name,
-                arguments=arguments or {},
+                arguments=call_args,
                 cancel_event=cancel_event,
             )
             result["mcp_server"] = desc["server_name"]
@@ -567,7 +658,7 @@ class MCPManager:
         except MCPTimeoutError as exc:
             return {"success": False, "error": str(exc), "timeout": True}
         except Exception as exc:
-            return {"success": False, "error": f"MCP araç çağrısı başarısız ({qualified_name}): {exc}"}
+            return {"success": False, "error": f"MCP tool call failed ({qualified_name}): {exc}"}
 
     def shutdown_all(self) -> None:
         """Tüm açık stdio ve HTTP-SSE MCP istemcilerini temiz şekilde sonlandırır."""

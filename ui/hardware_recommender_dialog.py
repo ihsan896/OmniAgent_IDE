@@ -15,7 +15,7 @@ import re
 import subprocess
 from typing import Any, Dict, List, Optional, Set
 
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QThread, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -40,40 +40,11 @@ from core.hardware import HardwareProfile, detect_hardware, recommend_local_mode
 from core.i18n import get_language, t
 from core.model_registry import ModelRegistry
 from core.modelfile_builder import build_ollama_model
-from ui.theme_manager import get_theme
+from ui.theme_manager import configure_dialog_window, get_theme
+from ui.worker_utils import shutdown_worker
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 _PCT_RE = re.compile(r"(\d{1,3})%")
-
-# Pencere kapanırken henüz tamamlanmamış QThread'leri GC crash'inden koruyan modül havuzu
-_RETIRED_WORKERS: List[QThread] = []
-
-
-def _retire_running_worker(worker: Optional[QThread]) -> None:
-    """Çalışan bir QThread'i pencereden güvenle ayırıp bitişinde temizlenmek üzere havuza alır."""
-    if worker is None:
-        return
-    try:
-        worker.setParent(None)
-    except Exception:
-        pass
-    if worker not in _RETIRED_WORKERS:
-        _RETIRED_WORKERS.append(worker)
-
-    def _cleanup(w=worker):
-        if w in _RETIRED_WORKERS:
-            _RETIRED_WORKERS.remove(w)
-        try:
-            w.deleteLater()
-        except Exception:
-            pass
-
-    try:
-        worker.finished.connect(_cleanup)
-    except Exception:
-        pass
-    if not worker.isRunning():
-        _cleanup()
 
 
 def _ollama_env() -> Dict[str, str]:
@@ -196,7 +167,7 @@ class ModelInstallWorker(QThread):
     def run(self):
         base_model = str(self.model_entry.get("model_id", "")).strip()
         if not base_model:
-            self.failed.emit("Model ID boş.")
+            self.failed.emit(t("hw_err_empty_id"))
             return
 
         env = _ollama_env()
@@ -216,7 +187,7 @@ class ModelInstallWorker(QThread):
             )
             self._proc = proc
         except FileNotFoundError:
-            self.failed.emit("ollama komutu bulunamadı. Lütfen başlatıcıyı çalıştırın veya Ollama kurun.")
+            self.failed.emit(t("hw_err_no_ollama"))
             return
         except Exception as e:
             self.failed.emit(str(e))
@@ -231,7 +202,7 @@ class ModelInstallWorker(QThread):
                     proc.terminate()
                 except Exception:
                     pass
-                self.failed.emit("İptal edildi.")
+                self.failed.emit(t("hw_err_cancelled"))
                 return
             cleaned = _ANSI_RE.sub("", raw_line).replace("\r", " ").strip()
             if not cleaned:
@@ -250,11 +221,11 @@ class ModelInstallWorker(QThread):
         rc = proc.wait()
         self._proc = None
         if self._cancel_requested:
-            self.failed.emit("İptal edildi.")
+            self.failed.emit(t("hw_err_cancelled"))
             return
         if rc != 0:
             detail = " | ".join(tail_lines[-3:]) or f"exit code {rc}"
-            self.failed.emit(f"ollama pull başarısız: {detail}")
+            self.failed.emit(t("hw_err_pull_failed", detail=detail))
             return
 
         # Adım 2: Birleşik omni_base.Modelfile üzerinden optimize edilmiş hedef modeli derle (global os.environ mutasyonu olmadan)
@@ -297,7 +268,7 @@ class ModelInstallWorker(QThread):
             else:
                 saved = self.registry.add_model(payload)
         except Exception as e:
-            self.failed.emit(f"ModelRegistry kayıt hatası: {e}")
+            self.failed.emit(t("hw_err_registry", error=e))
             return
 
         self.progress.emit(100, t("hw_install_success", name=saved["display_name"]))
@@ -329,6 +300,7 @@ class HardwareRecommenderDialog(QDialog):
 
         self.setWindowTitle(t("hw_dialog_title"))
         self.resize(960, 620)
+        configure_dialog_window(self, min_width=600, min_height=420)
         self._apply_theme_styles()
         self._init_ui()
         self._populate_table()
@@ -608,44 +580,29 @@ class HardwareRecommenderDialog(QDialog):
         QMessageBox.warning(self, t("hw_dialog_title"), t("hw_install_fail", error=err))
 
     def closeEvent(self, event):
-        if self._install_worker is not None:
-            iw = self._install_worker
-            self._install_worker = None
-            for sig, slot in (
+        iw = self._install_worker
+        self._install_worker = None
+        shutdown_worker(
+            iw,
+            disconnect_pairs=(
                 (iw.progress, self._on_install_progress),
                 (iw.completed, self._on_install_completed),
                 (iw.failed, self._on_install_failed),
-            ):
-                try:
-                    sig.disconnect(slot)
-                except Exception:
-                    pass
-            if iw.isRunning():
-                iw.request_cancel(force_kill=False)
-                iw.wait(1000)
-            if iw.isRunning():
-                iw.request_cancel(force_kill=True)
-                iw.wait(500)
-            if iw.isRunning():
-                _retire_running_worker(iw)
-            else:
-                iw.deleteLater()
+            ) if iw is not None else (),
+            cancel_fn=(lambda: iw.request_cancel(force_kill=False)) if iw is not None else None,
+            force_cancel_fn=(lambda: iw.request_cancel(force_kill=True)) if iw is not None else None,
+            wait_ms=1000,
+            force_wait_ms=500,
+        )
 
-        if self._sync_worker is not None:
-            sw = self._sync_worker
-            self._sync_worker = None
-            for sig, slot in (
+        sw = self._sync_worker
+        self._sync_worker = None
+        shutdown_worker(
+            sw,
+            disconnect_pairs=(
                 (sw.synced, self._on_catalog_synced),
                 (sw.failed, self._on_catalog_sync_failed),
-            ):
-                try:
-                    sig.disconnect(slot)
-                except Exception:
-                    pass
-            if sw.isRunning():
-                sw.wait(1000)
-            if sw.isRunning():
-                _retire_running_worker(sw)
-            else:
-                sw.deleteLater()
+            ) if sw is not None else (),
+            wait_ms=1000,
+        )
         super().closeEvent(event)

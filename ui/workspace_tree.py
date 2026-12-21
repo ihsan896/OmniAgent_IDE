@@ -9,7 +9,6 @@ Sürüm: 3.0 (Manual Host PC Workspace & Multi-Mode Edition)
 
 import os
 import json
-from pathlib import Path
 from typing import Optional
 
 from PySide6.QtWidgets import (QSizePolicy, 
@@ -17,8 +16,9 @@ from PySide6.QtWidgets import (QSizePolicy,
     QPushButton, QHBoxLayout, QListWidget, QListWidgetItem, QMenu
 )
 from PySide6.QtWidgets import QFileSystemModel
-from PySide6.QtCore import QDir, Qt, Signal, QModelIndex
+from PySide6.QtCore import Qt, Signal, QModelIndex
 
+from core.i18n import t
 from core.paths import CHATS_DIR as _CHATS_PATH
 
 # Mutlak ve PyInstaller frozen-uyumlu chats dizini
@@ -49,7 +49,7 @@ class WorkspaceTree(QWidget):
         self.setStyleSheet("background-color: #161616; color: #D4D4D4; border: none;")
 
         # New Chat Butonu
-        self.btn_new_chat = QPushButton("➕ New Chat")
+        self.btn_new_chat = QPushButton(t("new_chat"))
         self.btn_new_chat.setStyleSheet("""
             QPushButton {
                 background-color: #2F3336;
@@ -67,7 +67,7 @@ class WorkspaceTree(QWidget):
         layout.addSpacing(15)
 
         # Recent Chats Bölümü
-        self.chat_title = QLabel("RECENT CHATS")
+        self.chat_title = QLabel(t("recent_chats"))
         self.chat_title.setStyleSheet(
             "font-weight: bold; font-size: 11px; padding: 2px; color: #888888; letter-spacing: 1px;"
         )
@@ -90,12 +90,12 @@ class WorkspaceTree(QWidget):
 
         # Workspace Başlık + Open Folder
         top_layout = QHBoxLayout()
-        self.workspace_title = QLabel("WORKSPACE")
+        self.workspace_title = QLabel(t("workspace_title"))
         self.workspace_title.setStyleSheet(
             "font-weight: bold; font-size: 11px; padding: 2px; color: #888888; letter-spacing: 1px;"
         )
-        self.btn_open_folder = QPushButton("📂 Open")
-        self.btn_open_folder.setToolTip("Çalışma dizinini seç ve aç")
+        self.btn_open_folder = QPushButton(t("open_folder"))
+        self.btn_open_folder.setToolTip(t("open_folder_tooltip"))
         self.btn_open_folder.setStyleSheet("""
             QPushButton { background-color: transparent; color: #CCCCCC; border: none; padding: 2px 5px; }
             QPushButton:hover { background-color: #333333; border-radius: 4px; }
@@ -106,7 +106,7 @@ class WorkspaceTree(QWidget):
         layout.addLayout(top_layout)
 
         # Boş Workspace Durum Bilgilendirme Etiketi (Açılışta gösterilir)
-        self.lbl_empty_workspace = QLabel("📂 Çalışma dizini seçilmedi.\nDosyaları görmek için yukarıdaki\n'📂 Open' butonuna tıklayın.")
+        self.lbl_empty_workspace = QLabel(t("empty_workspace"))
         self.lbl_empty_workspace.setAlignment(Qt.AlignCenter)
         self.lbl_empty_workspace.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.lbl_empty_workspace.setStyleSheet("""
@@ -141,25 +141,18 @@ class WorkspaceTree(QWidget):
         layout.addWidget(self.tree)
 
         
-        # Alt Butonlar Üst Satır (Web / Reverse Eng)
-        btn_layout_top = QHBoxLayout()
-        self.btn_web = QPushButton("Web (Ctrl+W)")
-        self.btn_web.setStyleSheet(self._btn_style())
-        self.btn_reverse = QPushButton("Rev-Eng (Ctrl+J)")
-        self.btn_reverse.setStyleSheet(self._btn_style())
-        btn_layout_top.addWidget(self.btn_web)
-        btn_layout_top.addWidget(self.btn_reverse)
-        layout.addLayout(btn_layout_top)
+        # Compact Quick Actions dropdown (replaces 4 bottom buttons)
+        self.btn_quick_actions = QPushButton(t("btn_quick_actions"))
+        self.btn_quick_actions.setToolTip(t("btn_quick_actions_tooltip"))
+        self.btn_quick_actions.setStyleSheet(self._btn_style())
 
-        # Alt Butonlar Alt Satır (OCR / GitHub)
-        btn_layout = QHBoxLayout()
-        self.btn_ocr = QPushButton("OCR (Ctrl+U)")
-        self.btn_ocr.setStyleSheet(self._btn_style())
-        self.btn_git = QPushButton("GitHub (Ctrl+B)")
-        self.btn_git.setStyleSheet(self._btn_style())
-        btn_layout.addWidget(self.btn_ocr)
-        btn_layout.addWidget(self.btn_git)
-        layout.addLayout(btn_layout)
+        self.quick_actions_menu = QMenu(self)
+        self.act_web = self.quick_actions_menu.addAction(f"🌐 {t('btn_web')}")
+        self.act_reverse = self.quick_actions_menu.addAction(f"🔬 {t('btn_rev_eng')}")
+        self.act_ocr = self.quick_actions_menu.addAction(f"🖼️ {t('btn_ocr')}")
+        self.act_git = self.quick_actions_menu.addAction(f"📦 {t('btn_git')}")
+        self.btn_quick_actions.setMenu(self.quick_actions_menu)
+        layout.addWidget(self.btn_quick_actions)
 
     def apply_personalization(self, settings: dict, theme: dict):
         """Dil ve tema değişikliklerini sol panele yeniden başlatmadan anında uygular."""
@@ -224,18 +217,27 @@ class WorkspaceTree(QWidget):
         btn_qss = f"""
             QPushButton {{
                 background-color: {p['bg_button']}; color: {p['text_primary']};
-                border: 1px solid {p['border']}; border-radius: 3px; padding: 5px;
+                border: 1px solid {p['border']}; border-radius: 4px; padding: 6px 8px;
+                font-weight: bold; text-align: left;
             }}
             QPushButton:hover {{ background-color: {p['bg_button_hover']}; }}
         """
-        for btn, key in (
-            (self.btn_web, "btn_web"),
-            (self.btn_reverse, "btn_rev_eng"),
-            (self.btn_ocr, "btn_ocr"),
-            (self.btn_git, "btn_git"),
-        ):
-            btn.setText(t(key))
-            btn.setStyleSheet(btn_qss)
+        menu_qss = f"""
+            QMenu {{
+                background-color: {p['bg_surface']}; color: {p['text_primary']};
+                border: 1px solid {p['border']}; padding: 4px;
+            }}
+            QMenu::item {{ padding: 5px 12px; border-radius: 3px; }}
+            QMenu::item:selected {{ background-color: {p['bg_selection']}; }}
+        """
+        self.btn_quick_actions.setText(t("btn_quick_actions"))
+        self.btn_quick_actions.setToolTip(t("btn_quick_actions_tooltip"))
+        self.btn_quick_actions.setStyleSheet(btn_qss)
+        self.quick_actions_menu.setStyleSheet(menu_qss)
+        self.act_web.setText(f"🌐 {t('btn_web')}")
+        self.act_reverse.setText(f"🔬 {t('btn_rev_eng')}")
+        self.act_ocr.setText(f"🖼️ {t('btn_ocr')}")
+        self.act_git.setText(f"📦 {t('btn_git')}")
         self.refresh_chat_list()
 
     def _btn_style(self):
@@ -301,7 +303,7 @@ class WorkspaceTree(QWidget):
                 with open(path, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 chat_id = data.get("chat_id", "")
-                title   = data.get("title", "Sohbet")
+                title   = data.get("title") or t("new_chat_title")
                 if not chat_id:
                     continue
                 item = QListWidgetItem(f"💬 {title}")

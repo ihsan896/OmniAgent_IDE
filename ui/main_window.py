@@ -1,4 +1,4 @@
-from PySide6.QtWidgets import QMainWindow, QWidget, QVBoxLayout, QSplitter
+from PySide6.QtWidgets import QInputDialog, QMainWindow, QMenu, QMessageBox, QTabWidget, QWidget, QVBoxLayout, QSplitter
 from PySide6.QtCore import Qt, QMutex, QThread, QWaitCondition, Signal
 from PySide6.QtGui import QIcon, QShortcut, QKeySequence
 import html as html_lib
@@ -6,7 +6,16 @@ import os
 import re
 import threading
 
+from ui.activity_panel import ActivityPanel
 from ui.effort_slider import EffortSlider
+from ui.terminal_panel import TerminalPanel
+from ui.window_actions import (
+    open_checkpoint_rollback_dialog as _action_open_rollback,
+    open_guide_dialog as _action_open_guide,
+    open_latest_diff_tab as _action_open_diff,
+    open_model_context_dialog as _action_open_model_ctx,
+    prune_ghost_models_quick as _action_prune_ghosts,
+)
 from ui.workspace_tree import WorkspaceTree
 from ui.chat_panel import ChatPanel
 from ui.add_key_dialog import AddKeyDialog
@@ -16,7 +25,7 @@ from ui.mcp_manager_dialog import MCPManagerDialog
 from ui.model_manager_dialog import ModelManagerDialog
 from ui.oobe_wizard import OOBEWizard
 from ui.settings_dialog import SettingsDialog
-from ui.theme_manager import THEMES, apply_settings_to_app, get_theme
+from ui.theme_manager import THEMES, apply_settings_to_app, clamp_window_to_screen, get_theme
 from ui.tool_approval_dialog import ToolApprovalDialog
 from core.agent import OmniAgent, OLLAMA_MODEL_MAPPING
 from core.catalog import CatalogManager, has_any_cloud_api_key
@@ -66,6 +75,10 @@ class AgentWorker(QThread):
     error = Signal(str)
     status = Signal(str)
     approval_requested = Signal(str, object)
+    ask_user_requested = Signal(str, str, object)
+    stream_delta = Signal(str, str)
+    activity_event = Signal(str, str, object)
+    terminal_output = Signal(object)
     stopped = Signal()
 
     def __init__(self, agent: OmniAgent, message: str):
@@ -79,8 +92,12 @@ class AgentWorker(QThread):
         self._approval_result = False
 
     def cancel(self):
-        """İşbirlikçi iptal sinyali gönderir ve bekleyen Full Ask onayını deadlock olmadan uyandırır."""
+        """İşbirlikçi iptal sinyali gönderir ve bekleyen Full Ask / ask_user isteklerini uyandırır."""
         self._cancel_event.set()
+        try:
+            self.agent.ask_user_broker.cancel_all()
+        except Exception:
+            pass
         self._approval_mutex.lock()
         try:
             self._approval_result = False
@@ -125,6 +142,26 @@ class AgentWorker(QThread):
                 None if self._cancel_event.is_set() else self.status.emit(msg)
             )
             self.agent.set_approval_callback(self.request_approval)
+            self._ask_cb = lambda req: (
+                None
+                if self._cancel_event.is_set()
+                else self.ask_user_requested.emit(
+                    str(req.get("request_id", "")),
+                    str(req.get("question", "")),
+                    list(req.get("options") or []),
+                )
+            )
+            self.agent.set_ask_user_callback(self._ask_cb)
+            self._stream_cb = lambda kind, delta: (
+                None if self._cancel_event.is_set() else self.stream_delta.emit(str(kind), str(delta))
+            )
+            self._activity_cb = lambda kind, msg, meta: (
+                self.activity_event.emit(str(kind), str(msg), dict(meta or {}))
+            )
+            self._term_cb = lambda res: self.terminal_output.emit(dict(res or {}))
+            self.agent.stream_callback = self._stream_cb
+            self.agent.activity_callback = self._activity_cb
+            self.agent.terminal_output_callback = self._term_cb
             response = self.agent.chat(self.message, cancel_event=self._cancel_event)
             if self._cancel_event.is_set():
                 return
@@ -151,6 +188,14 @@ class AgentWorker(QThread):
         finally:
             if self.agent.approval_callback == self.request_approval:
                 self.agent.set_approval_callback(None)
+            if hasattr(self, "_ask_cb") and self.agent._ask_user_callback == self._ask_cb:
+                self.agent.set_ask_user_callback(None)
+            if hasattr(self, "_stream_cb") and self.agent.stream_callback == self._stream_cb:
+                self.agent.stream_callback = None
+            if hasattr(self, "_activity_cb") and self.agent.activity_callback == self._activity_cb:
+                self.agent.activity_callback = None
+            if hasattr(self, "_term_cb") and self.agent.terminal_output_callback == self._term_cb:
+                self.agent.terminal_output_callback = None
             self.stopped.emit()
 
 
@@ -159,6 +204,7 @@ class MainWindow(QMainWindow):
         self,
         initial_workspace: str | None = None,
         settings_manager: SettingsManager | None = None,
+        mock_ai: bool = False,
     ):
         super().__init__()
         self.settings_manager = settings_manager or SettingsManager()
@@ -166,21 +212,42 @@ class MainWindow(QMainWindow):
         icon_path = get_app_icon_path()
         if icon_path is not None:
             self.setWindowIcon(QIcon(str(icon_path)))
-        self.resize(1200, 800)
+        self.setWindowFlags(
+            (self.windowFlags() & ~Qt.FramelessWindowHint)
+            | Qt.WindowMinimizeButtonHint
+            | Qt.WindowMaximizeButtonHint
+            | Qt.WindowCloseButtonHint
+        )
+        self.setMinimumSize(640, 480)
+        clamp_window_to_screen(self, 1200, 800)
 
         # Aktif ve iptal edilip kapanmayı bekleyen worker referansları (GC crash koruması)
         self._worker: AgentWorker | None = None
         self._retired_workers: list[AgentWorker] = []
         self._bg_tasks: list[TaskWorker] = []
         self._active_approval_dialog: ToolApprovalDialog | None = None
+        self._active_ask_dialog: QInputDialog | None = None
 
         # Ajan Motorunu ve 2025-2026 Katalog Yöneticisini Başlat
-        self.agent = OmniAgent()
+        self.agent = OmniAgent(mock_ai=mock_ai)
         self.agent.chats_dir = CHATS_DIR  # Mutlak yol enjeksiyon
         self.catalog_manager = CatalogManager()
         self._startup_fallback_model_name: str | None = None
+        try:
+            self._startup_pruned_builtins = self.agent.model_registry.prune_unconfigured_builtins(
+                ollama_mapping=OLLAMA_MODEL_MAPPING
+            )
+        except Exception:
+            self._startup_pruned_builtins = {"removed": [], "removed_count": 0, "remaining_count": 0}
 
         self.init_ui()
+        if self._startup_pruned_builtins.get("removed_count", 0) > 0:
+            pruned_n = int(self._startup_pruned_builtins["removed_count"])
+            self.activity_panel.record_event(
+                "models",
+                f"Auto-pruned {pruned_n} unconfigured builtin model(s).",
+                {"removed_count": pruned_n},
+            )
         self.setup_shortcuts()
         self.setup_integrations()
 
@@ -224,6 +291,11 @@ class MainWindow(QMainWindow):
             if task.isRunning():
                 task.wait(2000)
         try:
+            if hasattr(self, "terminal_panel"):
+                self.terminal_panel.shutdown()
+        except Exception:
+            pass
+        try:
             self.agent.mcp_manager.shutdown_all()
         except Exception:
             pass
@@ -241,18 +313,23 @@ class MainWindow(QMainWindow):
         self.effort_slider.effort_changed.connect(self.agent.set_effort)
         self.effort_slider.execution_mode_changed.connect(self.on_execution_mode_changed)
 
-        # Ana Bölücü (Sol: Dizin, Sağ: Sohbet)
+        # Ana Bölücü (Sol: Dizin, Sağ: Sekmeli Çalışma Alanı)
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(1)
-        splitter.setStyleSheet("QSplitter::handle { background-color: #333333; }")
+        splitter.setChildrenCollapsible(True)
+        self._main_splitter = splitter
+        _init_p = get_theme(self.settings_manager.get("theme", "dark_obsidian"))
+        splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {_init_p['border_subtle']}; }}")
 
         # Sol Panel (Workspace Tree) - Başlangıçta boş başlatılır (otomatik yükleme kaldırıldı)
         self.workspace_tree = WorkspaceTree(None)
+        self.workspace_tree.setMinimumWidth(140)
         splitter.addWidget(self.workspace_tree)
 
         # Merkez Panel (Chat Panel)
         self.chat_panel = ChatPanel()
         self.chat_panel.send_requested.connect(self.process_message)
+        self.chat_panel.stop_requested.connect(self.stop_active_request)
 
         # Effort slider'ı, dinamik Model Seçiciyi, Modeller & API ve Ayarlar butonlarını chat_panel içine ekle
         from PySide6.QtWidgets import QHBoxLayout, QComboBox, QLabel, QPushButton
@@ -262,7 +339,19 @@ class MainWindow(QMainWindow):
 
         self.lbl_model = QLabel(t("active_model"))
         self.model_combo = QComboBox()
-        self.model_combo.setMinimumWidth(160)
+        self.model_combo.setMinimumWidth(90)
+        self.model_combo.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.model_combo.customContextMenuRequested.connect(self._show_model_combo_context_menu)
+
+        self.btn_model_memory = QPushButton("🧠")
+        self.btn_model_memory.setFixedWidth(30)
+        self.btn_model_memory.setToolTip(t("model_memory_ctx_tooltip"))
+        self.btn_model_memory.clicked.connect(self.open_model_context_dialog)
+
+        self.btn_delete_model = QPushButton("🗑️")
+        self.btn_delete_model.setFixedWidth(30)
+        self.btn_delete_model.setToolTip(t("delete_active_model_tooltip"))
+        self.btn_delete_model.clicked.connect(lambda: self.delete_active_model(confirm=True))
 
         self.btn_add_key = QPushButton(t("btn_add_key"))
         self.btn_add_key.setToolTip(t("add_key_subtitle"))
@@ -272,17 +361,31 @@ class MainWindow(QMainWindow):
         self.btn_manage_models.setToolTip(t("btn_models_api_tooltip"))
         self.btn_manage_models.clicked.connect(self.open_model_manager)
 
-        self.btn_hw_recommend = QPushButton(t("btn_hw_recommend"))
-        self.btn_hw_recommend.setToolTip(t("btn_hw_recommend_tooltip"))
-        self.btn_hw_recommend.clicked.connect(self.open_hardware_recommender)
+        self.btn_tools = QPushButton(t("btn_tools_menu"))
+        self.btn_tools.setToolTip(t("btn_tools_tooltip"))
+        self.tools_menu = QMenu(self)
+        self.act_hw_recommend = self.tools_menu.addAction(f"{t('btn_hw_recommend')} (Ctrl+H)")
+        self.act_hw_recommend.triggered.connect(self.open_hardware_recommender)
+        self.act_mcp_manager = self.tools_menu.addAction(f"{t('btn_mcp')} (Ctrl+K)")
+        self.act_mcp_manager.triggered.connect(self.open_mcp_manager)
+        self.act_prune_ghosts = self.tools_menu.addAction(t("btn_prune_ghosts"))
+        self.act_prune_ghosts.triggered.connect(self.prune_ghost_models_quick)
+        self.tools_menu.addSeparator()
+        self.act_cmd_palette = self.tools_menu.addAction(t("btn_cmd_palette"))
+        self.act_cmd_palette.triggered.connect(self.open_command_palette)
+        self.btn_tools.setMenu(self.tools_menu)
 
-        self.btn_mcp = QPushButton(t("btn_mcp"))
-        self.btn_mcp.setToolTip(t("btn_mcp_tooltip"))
-        self.btn_mcp.clicked.connect(self.open_mcp_manager)
+        self.btn_lang = QPushButton("🌐 EN")
+        self.btn_lang.setToolTip(t("btn_lang_toggle_tooltip"))
+        self.btn_lang.clicked.connect(self.toggle_language_live)
 
         self.btn_settings = QPushButton(t("btn_settings"))
         self.btn_settings.setToolTip(t("btn_settings_tooltip"))
         self.btn_settings.clicked.connect(self.open_settings_dialog)
+
+        self.btn_guide = QPushButton(t("btn_guide"))
+        self.btn_guide.setToolTip(t("btn_guide_tooltip"))
+        self.btn_guide.clicked.connect(self.open_guide_dialog)
 
         self._refresh_model_combo(preserve_active=False)
         self.model_combo.currentIndexChanged.connect(self.on_model_changed)
@@ -290,11 +393,14 @@ class MainWindow(QMainWindow):
         self.effort_slider.set_model_selector(
             self.lbl_model,
             self.model_combo,
-            btn_manage=self.btn_manage_models,
+            btn_model_memory=self.btn_model_memory,
+            btn_delete_model=self.btn_delete_model,
             btn_add_key=self.btn_add_key,
-            btn_hw=self.btn_hw_recommend,
-            btn_mcp=self.btn_mcp,
+            btn_manage=self.btn_manage_models,
+            btn_tools=self.btn_tools,
+            btn_lang=self.btn_lang,
             btn_settings=self.btn_settings,
+            btn_guide=self.btn_guide,
         )
         effort_container.addWidget(self.effort_slider)
         self.chat_panel.layout().insertLayout(1, effort_container)
@@ -304,7 +410,20 @@ class MainWindow(QMainWindow):
         self._apply_model_at_index(self.model_combo.currentIndex(), announce=False)
         self._ensure_local_fallback_if_no_cloud_keys()
 
-        splitter.addWidget(self.chat_panel)
+        # Right-side streamlined workspace: Chat | Activity | Terminal
+        self.activity_panel = ActivityPanel(parent=self)
+        self.activity_panel.rollback_requested.connect(self.open_checkpoint_rollback_dialog)
+
+        self.terminal_panel = TerminalPanel(parent=self)
+
+        self.workspace_tabs = QTabWidget()
+        self.workspace_tabs.setMinimumWidth(300)
+        self.workspace_tabs.addTab(self.chat_panel, t("tab_chat"))
+        self.workspace_tabs.addTab(self.activity_panel, t("tab_activity"))
+        self.workspace_tabs.addTab(self.terminal_panel, t("tab_terminal"))
+        self.workspace_tabs.setCurrentIndex(0)
+
+        splitter.addWidget(self.workspace_tabs)
         splitter.setSizes([260, 940])
         main_layout.addWidget(splitter)
 
@@ -319,22 +438,50 @@ class MainWindow(QMainWindow):
     def apply_personalization(self, settings: dict, theme: dict | None = None):
         """Dil, tema, UI/kod yazı tipi, donanım profili ve kullanıcı adını anında uygular."""
         p = theme or get_theme(settings.get("theme", "dark_obsidian"))
-        set_language(settings.get("language", "EN"))
-        self.agent.set_language(settings.get("language", "EN"))
+        active_lang = str(settings.get("language", "EN") or "EN").strip().upper()
+        set_language(active_lang)
+        self.agent.set_language(active_lang)
         self.agent.set_hardware_tuning(settings.get("auto_tuned_hardware"))
+        if "auto_verify_enabled" in settings:
+            self.agent.auto_verify_enabled = bool(settings.get("auto_verify_enabled"))
+        prev_defaults = getattr(self, "_last_applied_defaults", None)
+        cur_defaults = (
+            settings.get("default_effort"),
+            settings.get("default_execution_mode"),
+        )
+        if prev_defaults != cur_defaults:
+            if cur_defaults[0]:
+                self.agent.set_effort(str(cur_defaults[0]))
+            if cur_defaults[1]:
+                self.agent.set_execution_mode(str(cur_defaults[1]))
+            self._last_applied_defaults = cur_defaults
+        self.effort_slider.sync_state(self.agent.effort_level, self.agent.execution_mode)
+        if hasattr(self, "terminal_panel"):
+            self.terminal_panel.set_read_only_blocked(self.agent.execution_mode == "Read-Only")
         self.setWindowTitle(t("app_title"))
 
         self.lbl_model.setText(t("active_model"))
+        if self.model_combo.count() == 1 and self.model_combo.itemData(0, Qt.UserRole) is None:
+            self.model_combo.setItemText(0, t("no_models_placeholder"))
+        self.btn_model_memory.setToolTip(t("model_memory_ctx_tooltip"))
+        self.btn_delete_model.setToolTip(t("delete_active_model_tooltip"))
         self.btn_add_key.setText(t("btn_add_key"))
         self.btn_add_key.setToolTip(t("add_key_subtitle"))
         self.btn_manage_models.setText(t("btn_models_api"))
         self.btn_manage_models.setToolTip(t("btn_models_api_tooltip"))
-        self.btn_hw_recommend.setText(t("btn_hw_recommend"))
-        self.btn_hw_recommend.setToolTip(t("btn_hw_recommend_tooltip"))
-        self.btn_mcp.setText(t("btn_mcp"))
-        self.btn_mcp.setToolTip(t("btn_mcp_tooltip"))
+        self.btn_tools.setText(t("btn_tools_menu"))
+        self.btn_tools.setToolTip(t("btn_tools_tooltip"))
+        self.act_hw_recommend.setText(f"{t('btn_hw_recommend')} (Ctrl+H)")
+        self.act_mcp_manager.setText(f"{t('btn_mcp')} (Ctrl+K)")
+        self.act_prune_ghosts.setText(t("btn_prune_ghosts"))
+        self.act_cmd_palette.setText(t("btn_cmd_palette"))
+        if hasattr(self, "btn_lang"):
+            self.btn_lang.setText(f"🌐 {active_lang}")
+            self.btn_lang.setToolTip(t("btn_lang_toggle_tooltip"))
         self.btn_settings.setText(t("btn_settings"))
         self.btn_settings.setToolTip(t("btn_settings_tooltip"))
+        self.btn_guide.setText(t("btn_guide"))
+        self.btn_guide.setToolTip(t("btn_guide_tooltip"))
 
         toolbar_btn_qss = f"""
             QPushButton {{
@@ -343,16 +490,41 @@ class MainWindow(QMainWindow):
                 padding: 3px 8px; font-size: 11px; font-weight: bold;
             }}
             QPushButton:hover {{ background-color: {p['bg_button_hover']}; border-color: {p['assistant_color']}; }}
+            QPushButton:disabled {{ color: {p['text_muted']}; border-color: {p['border_subtle']}; }}
+        """
+        menu_qss = f"""
+            QMenu {{
+                background-color: {p['bg_surface']}; color: {p['text_primary']};
+                border: 1px solid {p['border']}; padding: 4px;
+            }}
+            QMenu::item {{ padding: 5px 14px; border-radius: 3px; }}
+            QMenu::item:selected {{ background-color: {p['bg_selection']}; }}
+            QMenu::separator {{ height: 1px; background: {p['border_subtle']}; margin: 4px 6px; }}
         """
         self.btn_add_key.setStyleSheet(
             f"QPushButton {{ background-color: {p['accent']}; color: #FFFFFF; "
             f"border: 1px solid {p['border']}; border-radius: 4px; padding: 3px 8px; font-size: 11px; font-weight: bold; }}"
             f"QPushButton:hover {{ background-color: {p['accent_hover']}; }}"
         )
+        self.btn_model_memory.setStyleSheet(
+            f"QPushButton {{ background-color: {p['bg_button']}; color: {p['text_strong']}; "
+            f"border: 1px solid {p['border']}; border-radius: 4px; padding: 3px 4px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background-color: {p['bg_button_hover']}; border-color: {p['assistant_color']}; }}"
+            f"QPushButton:disabled {{ color: {p['text_muted']}; border-color: {p['border_subtle']}; }}"
+        )
+        self.btn_delete_model.setStyleSheet(
+            f"QPushButton {{ background-color: {p['bg_button']}; color: {p['text_strong']}; "
+            f"border: 1px solid {p['border']}; border-radius: 4px; padding: 3px 4px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background-color: #B71C1C; color: #FFFFFF; border-color: #E53935; }}"
+            f"QPushButton:disabled {{ color: {p['text_muted']}; border-color: {p['border_subtle']}; }}"
+        )
         self.btn_manage_models.setStyleSheet(toolbar_btn_qss)
-        self.btn_hw_recommend.setStyleSheet(toolbar_btn_qss)
-        self.btn_mcp.setStyleSheet(toolbar_btn_qss)
+        self.btn_tools.setStyleSheet(toolbar_btn_qss)
+        self.tools_menu.setStyleSheet(menu_qss)
+        if hasattr(self, "btn_lang"):
+            self.btn_lang.setStyleSheet(toolbar_btn_qss)
         self.btn_settings.setStyleSheet(toolbar_btn_qss)
+        self.btn_guide.setStyleSheet(toolbar_btn_qss)
         self.model_combo.setStyleSheet(
             f"background-color: {p['bg_surface']}; color: {p['text_strong']}; "
             f"border: 1px solid {p['border']}; border-radius: 4px; padding: 2px 10px;"
@@ -361,14 +533,40 @@ class MainWindow(QMainWindow):
         self.chat_panel.apply_personalization(settings, p)
         self.workspace_tree.apply_personalization(settings, p)
         self.effort_slider.apply_personalization(settings, p)
+        if hasattr(self, "_main_splitter"):
+            self._main_splitter.setStyleSheet(f"QSplitter::handle {{ background-color: {p['border_subtle']}; }}")
+        if hasattr(self, "workspace_tabs"):
+            self.workspace_tabs.setTabText(0, t("tab_chat"))
+            self.workspace_tabs.setTabText(1, t("tab_activity"))
+            self.workspace_tabs.setTabText(2, t("tab_terminal"))
+        if hasattr(self, "activity_panel"):
+            self.activity_panel.apply_personalization(settings, p)
+        if hasattr(self, "terminal_panel"):
+            self.terminal_panel.apply_personalization(settings, p)
 
         # Sohbet geçmişi varsa yeni tema/kod fontu/isimle anında yeniden render et
         if self.agent.conversation_history:
             self.reload_chat_ui()
 
+    def toggle_language_live(self) -> str:
+        """One-click live EN <-> TR interface toggle (persisted immediately)."""
+        from PySide6.QtWidgets import QApplication
+
+        cur = str(self.settings_manager.get("language", "EN") or "EN").strip().upper()
+        nxt = "TR" if cur == "EN" else "EN"
+        saved = self.settings_manager.update({"language": nxt})
+        apply_settings_to_app(QApplication.instance(), saved, window=self)
+        self.update_monitor()
+        return nxt
+
     def open_settings_dialog(self):
         """Kişiselleştirme, OOBE yeniden başlatma ve Factory Reset penceresini (Ctrl+,) açar."""
+        from PySide6.QtWidgets import QApplication
+
         dialog = SettingsDialog(self.settings_manager, parent=self)
+        dialog.live_settings_changed.connect(
+            lambda live_cfg: apply_settings_to_app(QApplication.instance(), live_cfg, window=self)
+        )
         dialog.settings_updated.connect(self._on_settings_updated)
         dialog.factory_reset_completed.connect(self._on_factory_reset_completed)
         dialog.reopen_oobe_requested.connect(self.reopen_oobe_wizard)
@@ -392,7 +590,7 @@ class MainWindow(QMainWindow):
             self.settings_manager,
             model_registry=self.agent.model_registry,
             catalog_manager=self.catalog_manager,
-            fullscreen=True,
+            fullscreen=False,
             parent=self,
         )
         wizard.exec()
@@ -433,13 +631,17 @@ class MainWindow(QMainWindow):
         # Çekirdek IDE Eylemleri
         entries.extend([
             {"category": "Action", "label": "🔑 + Add Key (Auto-Detect Provider)", "keywords": "api key add cloud", "action": self.open_add_key_dialog},
+            {"category": "Action", "label": "🧠 Edit Active Model Memory & Context (Ctrl+E)", "keywords": "memory context num_ctx system prompt temperature", "action": self.open_model_context_dialog},
             {"category": "Action", "label": "⚙️ Models & API Manager (Ctrl+M)", "keywords": "models api keys catalog", "action": self.open_model_manager},
             {"category": "Action", "label": "🖥️ Hardware Model Recommender (Ctrl+H)", "keywords": "hardware ram vram local ollama pull", "action": self.open_hardware_recommender},
             {"category": "Action", "label": "⚙️ MCP Server Manager (Ctrl+K)", "keywords": "mcp ghidra frida radare2 hexstrike wiremcp", "action": self.open_mcp_manager},
             {"category": "Action", "label": "🎨 Personalization & Settings (Ctrl+,)", "keywords": "settings language font factory reset", "action": self.open_settings_dialog},
+            {"category": "Action", "label": "🌐 Toggle Language (EN ⇄ TR)", "keywords": "language english turkish tr en locale", "action": self.toggle_language_live},
             {"category": "Action", "label": "📂 Open Host PC Workspace Folder", "keywords": "workspace folder project open", "action": self.change_workspace},
             {"category": "Action", "label": "➕ New Chat", "keywords": "new chat clear session", "action": self.new_chat},
             {"category": "Action", "label": "🔄 Re-run Welcome Setup (OOBE)", "keywords": "oobe welcome onboarding wizard", "action": self.reopen_oobe_wizard},
+            {"category": "Action", "label": "🧹 Prune Ghost Models", "keywords": "ghost prune clean unused ollama api key", "action": self.prune_ghost_models_quick},
+            {"category": "Action", "label": "❓ User Guide (F1)", "keywords": "help guide manual documentation shortcuts", "action": self.open_guide_dialog},
         ])
 
         # Canlı Tema Değiştirme
@@ -477,26 +679,97 @@ class MainWindow(QMainWindow):
         )
 
     def _refresh_model_combo(self, preserve_active: bool = True):
-        """ModelRegistry üzerindeki tüm modelleri anında model_combo listesine yansıtır."""
+        """ModelRegistry üzerindeki tüm modelleri anında model_combo listesine yansıtır (boş listeyi destekler)."""
         prev_id = self.model_combo.currentData(Qt.UserRole) if preserve_active and self.model_combo.count() > 0 else self.agent.active_model_entry_id
         models = self.agent.model_registry.list_models()
 
         self.model_combo.blockSignals(True)
         self.model_combo.clear()
+        if not models:
+            self.model_combo.addItem(t("no_models_placeholder"), None)
+            self.model_combo.setCurrentIndex(0)
+            self.agent.active_model_entry_id = None
+            self.model_combo.blockSignals(False)
+            if hasattr(self, "btn_model_memory"):
+                self.btn_model_memory.setEnabled(False)
+            if hasattr(self, "btn_delete_model"):
+                self.btn_delete_model.setEnabled(False)
+            return
+
         selected_idx = 0
         for idx, entry in enumerate(models):
             self.model_combo.addItem(entry["display_name"], entry["id"])
             if prev_id and entry["id"] == prev_id:
                 selected_idx = idx
-        if self.model_combo.count() > 0:
-            self.model_combo.setCurrentIndex(selected_idx)
+        self.model_combo.setCurrentIndex(selected_idx)
         self.model_combo.blockSignals(False)
+        if hasattr(self, "btn_model_memory"):
+            self.btn_model_memory.setEnabled(True)
+        if hasattr(self, "btn_delete_model"):
+            self.btn_delete_model.setEnabled(True)
+
+    def _show_model_combo_context_menu(self, position):
+        menu = QMenu(self)
+        entry_id = self.model_combo.currentData(Qt.UserRole)
+        act_edit = menu.addAction(t("ctx_edit_active_model"))
+        act_edit.setEnabled(bool(entry_id))
+        act_delete = menu.addAction(t("ctx_delete_selected_model"))
+        act_delete.setEnabled(bool(entry_id))
+        act_manage = menu.addAction(t("ctx_open_model_manager"))
+        chosen = menu.exec(self.model_combo.mapToGlobal(position))
+        if chosen == act_edit:
+            self.open_model_context_dialog()
+        elif chosen == act_delete:
+            self.delete_active_model(confirm=True)
+        elif chosen == act_manage:
+            self.open_model_manager()
+
+    def open_model_context_dialog(self) -> bool:
+        return _action_open_model_ctx(self)
+
+    def delete_active_model(self, confirm: bool = True) -> bool:
+        """Deletes the currently selected active model from ModelRegistry and refreshes UI."""
+        entry_id = self.model_combo.currentData(Qt.UserRole)
+        if not entry_id:
+            return False
+        entry = self.agent.model_registry.get_model(entry_id)
+        display_name = entry["display_name"] if entry else self.model_combo.currentText()
+        if confirm:
+            reply = QMessageBox.question(
+                self,
+                t("delete_active_model_title"),
+                t("delete_active_model_confirm", name=display_name),
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return False
+
+        deleted = self.agent.model_registry.delete_model(entry_id)
+        if not deleted:
+            return False
+
+        self._refresh_model_combo(preserve_active=False)
+        self._apply_model_at_index(self.model_combo.currentIndex(), announce=False)
+        self.update_monitor()
+        notice = t("active_model_deleted", name=display_name)
+        self.activity_panel.record_event("models", notice, {"deleted_id": entry_id})
+        self.chat_panel.append_message(t("system_sender"), notice, is_user=False)
+        return True
+
+    def prune_ghost_models_quick(self) -> int:
+        return _action_prune_ghosts(self)
+
+    def open_guide_dialog(self):
+        _action_open_guide(self)
 
     def _apply_model_at_index(self, index: int, announce: bool = True):
         if index < 0 or index >= self.model_combo.count():
             return
         entry_id = self.model_combo.itemData(index, Qt.UserRole)
-        entry = self.agent.model_registry.get_model(entry_id) if entry_id else None
+        if not entry_id:
+            self.agent.active_model_entry_id = None
+            return
+        entry = self.agent.model_registry.get_model(entry_id)
         if entry:
             self.agent.set_model_config(entry)
             if announce:
@@ -677,7 +950,12 @@ class MainWindow(QMainWindow):
             self.model_combo.setCurrentIndex(matched_idx)
             self.model_combo.blockSignals(False)
 
-        self.effort_slider.sync_state(self.agent.effort_level, self.agent.execution_mode)
+        self.effort_slider.sync_state(
+            self.agent.effort_level,
+            self.agent.execution_mode,
+        )
+        if hasattr(self, "terminal_panel"):
+            self.terminal_panel.set_read_only_blocked(self.agent.execution_mode == "Read-Only")
 
         if self.agent.workspace_dir and os.path.isdir(str(self.agent.workspace_dir)):
             ws_str = str(self.agent.workspace_dir)
@@ -691,6 +969,8 @@ class MainWindow(QMainWindow):
 
     def on_execution_mode_changed(self, mode: str):
         self.agent.set_execution_mode(mode)
+        if hasattr(self, "terminal_panel"):
+            self.terminal_panel.set_read_only_blocked(self.agent.execution_mode == "Read-Only")
         safe_mode = html_lib.escape(self.agent.execution_mode)
         self.chat_panel.append_message(
             t("system_sender"),
@@ -740,6 +1020,17 @@ class MainWindow(QMainWindow):
             worker.wait(100)
         worker.deleteLater()
 
+    def stop_active_request(self):
+        """User clicked the Stop button: abort worker, interrupt terminal & ask_user prompts."""
+        had_worker = self._worker is not None and self._worker.isRunning()
+        self._stop_worker(wait_ms=500)
+        if had_worker:
+            self.chat_panel.append_message(
+                t("system_sender"),
+                t("request_stopped"),
+                is_user=False,
+            )
+
     def _stop_worker(self, wait_ms: int = 500):
         """Varsa çalışan worker'ı işbirlikçi iptal bayrağı ile güvenle durdur."""
         if self._active_approval_dialog is not None:
@@ -749,16 +1040,29 @@ class MainWindow(QMainWindow):
                 pass
             self._active_approval_dialog = None
 
+        if self._active_ask_dialog is not None:
+            try:
+                self._active_ask_dialog.reject()
+            except Exception:
+                pass
+            self._active_ask_dialog = None
+
+        try:
+            self.agent.ask_user_broker.cancel_all()
+        except Exception:
+            pass
+
         worker = self._worker
         self._worker = None
         self.agent.status_callback = None
         self.agent.set_approval_callback(None)
+        self.agent.set_ask_user_callback(None)
 
         if hasattr(self, "thinking_timer"):
             self.thinking_timer.stop()
         if hasattr(self, "chat_panel"):
             self.chat_panel.lbl_thinking.hide()
-            self.chat_panel.btn_send.setEnabled(True)
+            self.chat_panel.set_busy(False)
         if hasattr(self, "effort_slider"):
             self.effort_slider.setEnabled(True)
 
@@ -780,6 +1084,22 @@ class MainWindow(QMainWindow):
                 worker.approval_requested.disconnect(self._on_tool_approval_requested)
             except Exception:
                 pass
+            try:
+                worker.ask_user_requested.disconnect(self._on_ask_user_requested)
+            except Exception:
+                pass
+            try:
+                worker.stream_delta.disconnect(self.chat_panel.append_stream_delta)
+            except Exception:
+                pass
+            try:
+                worker.activity_event.disconnect(self.activity_panel.record_event)
+            except Exception:
+                pass
+            try:
+                worker.terminal_output.disconnect(self.terminal_panel.append_command_result)
+            except Exception:
+                pass
 
             if worker.isRunning():
                 worker.wait(wait_ms)
@@ -793,6 +1113,7 @@ class MainWindow(QMainWindow):
     def new_chat(self):
         self._stop_worker()
         self.agent.reset_conversation()
+        self.chat_panel.reset_view_state()
         self.chat_panel.browser.clear()
         self.chat_panel.append_message(t("system_sender"), t("new_chat_started"), is_user=False)
         self.workspace_tree.refresh_chat_list()
@@ -802,6 +1123,7 @@ class MainWindow(QMainWindow):
         if not chat_id:
             return
         self._stop_worker()
+        self.chat_panel.reset_view_state()
         self.agent.load_chat(chat_id)
         self._sync_ui_from_agent()
         self.reload_chat_ui()
@@ -811,9 +1133,18 @@ class MainWindow(QMainWindow):
         )
 
     def reload_chat_ui(self):
-        """Mevcut agent.conversation_history'yi ekrana basar."""
+        """Mevcut agent.conversation_history'yi ekrana temiz şekilde basar."""
+        from utils import validate_tool_call
+
         self.chat_panel.browser.clear()
-        internal_prefixes = ("[Sistem Bilgisi]", "Araç sonucu:", "[BELLEK SÜPÜRÜCÜ")
+        internal_prefixes = (
+            "[Sistem Bilgisi]",
+            "[System Info]",
+            "Araç sonucu:",
+            "Tool result:",
+            "[BELLEK SÜPÜRÜCÜ",
+            "[MEMORY SWEEPER",
+        )
         user_label = self.chat_panel.get_user_display_name()
         for idx, msg in enumerate(self.agent.conversation_history):
             role = msg.get("role", "")
@@ -823,17 +1154,35 @@ class MainWindow(QMainWindow):
                     continue
                 self.chat_panel.append_message(user_label, content, is_user=True)
             elif role == "assistant":
-                self.chat_panel.append_markdown("OmniAgent_İDE", content, msg_id=idx)
+                stripped = re.sub(
+                    r"<(?:thinking|think|reasoning)>.*?</(?:thinking|think|reasoning)>",
+                    "",
+                    content,
+                    flags=re.DOTALL | re.IGNORECASE,
+                ).strip()
+                tc = validate_tool_call(content)
+                is_pure_tool_json = False
+                if tc is not None:
+                    unwrapped = re.sub(r"^```(?:json)?\s*|\s*```$", "", stripped, flags=re.IGNORECASE | re.DOTALL).strip()
+                    if unwrapped.startswith("{") and unwrapped.endswith("}"):
+                        is_pure_tool_json = True
+                if is_pure_tool_json and tc is not None:
+                    self.chat_panel.append_message(
+                        t("system_sender"),
+                        f"🛠️ {t('tool_call_summary', tool=tc.get('tool', ''))}",
+                        is_user=False,
+                    )
+                else:
+                    self.chat_panel.append_markdown("OmniAgent_IDE", content, msg_id=idx)
 
     def delete_chat(self, chat_id: str):
-        """Bir sohbeti diskten sil; eğer aktifse yeni sohbet aç."""
-        path = os.path.join(CHATS_DIR, f"{chat_id}.json")
-        try:
-            os.remove(path)
-        except Exception:
-            pass
-        # Silinen sohbet aktif mi?
-        if self.agent.chat_id == chat_id:
+        """Bir sohbeti diskten güvenli şekilde sil; eğer aktifse yeni sohbet aç."""
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(chat_id or "").strip())[:64]
+        was_active = self.agent.chat_id in (chat_id, safe_id)
+        if was_active:
+            self._stop_worker()
+        self.agent.delete_chat(chat_id)
+        if was_active:
             self.new_chat()
         else:
             self.workspace_tree.refresh_chat_list()
@@ -856,32 +1205,51 @@ class MainWindow(QMainWindow):
             )
             self.agent.conversation_history.append({
                 "role": "user",
-                "content": (
-                    f"[Sistem Bilgisi] Aktif Host PC çalışma dizini (Workspace) bağlandı: {resolved}. "
-                    "Tüm dosya araçları (read_file, write_file, patch_file, list_dir) ve execute_terminal "
-                    "doğrudan bu dizinde çalışır. Dosyaları list_dir veya read_file ile okumadan ASLA içerik hakkında uydurma yapma."
-                )
+                "content": t("sys_ws_attached", path=resolved),
             })
             self.agent.save_chat()
 
     def on_file_double_clicked(self, index):
         file_path = self.workspace_tree.model.filePath(index)
-        if not self.workspace_tree.model.isDir(index):
-            from tools import TOOLS
-            result = TOOLS["read_file"](file_path)
-            if result.get("success"):
-                content = result.get("content", "")
-                self.chat_panel.append_markdown(
-                    t("file_content_sender"), f"**{file_path}**\n```\n{content[:2000]}\n```"
-                )
-                if len(content) > 2000:
-                    self.chat_panel.append_message(
-                        t("system_sender"), t("file_preview_truncated"), is_user=False, allow_html=True
-                    )
-            else:
-                self.chat_panel.append_message(
-                    t("error_sender"), t("file_read_error", error=result.get("error"))
-                )
+        if self.workspace_tree.model.isDir(index):
+            return
+        from pathlib import Path
+        from tools import get_workspace_dir
+
+        ws_dir = Path(self.agent.workspace_dir or get_workspace_dir()).resolve()
+        try:
+            resolved = Path(file_path).resolve()
+            rel_path = resolved.relative_to(ws_dir).as_posix()
+        except Exception:
+            err_msg = "Path escapes active workspace."
+            self.activity_panel.record_event("system", t("editor_open_blocked", error=err_msg), {"reason": "outside_workspace"})
+            self.chat_panel.append_message(t("error_sender"), t("editor_open_blocked", error=err_msg))
+            return
+
+        try:
+            raw_size = resolved.stat().st_size
+            size_str = f"{raw_size} B" if raw_size < 1024 else f"{raw_size / 1024.0:.1f} KB"
+        except OSError:
+            size_str = "?"
+
+        ref_token = f"@{rel_path}"
+        existing = self.chat_panel.input_box.toPlainText()
+        if ref_token not in existing:
+            sep = " " if existing and not existing.endswith((" ", "\n")) else ""
+            self.chat_panel.input_box.setPlainText(f"{existing}{sep}{ref_token} ")
+        self.workspace_tabs.setCurrentWidget(self.chat_panel)
+        self.chat_panel.input_box.setFocus()
+        self.activity_panel.record_event(
+            "system",
+            t("file_ref_added_activity", path=rel_path, size=size_str),
+            {"action": "reference_file", "rel_path": rel_path},
+        )
+
+    def open_latest_diff_tab(self):
+        _action_open_diff(self)
+
+    def open_checkpoint_rollback_dialog(self):
+        _action_open_rollback(self)
 
     # ──────────────────────────────────────────
     # MESAJ İŞLEME VE CANLI SAYAÇ
@@ -895,7 +1263,17 @@ class MainWindow(QMainWindow):
             )
             return
 
-        self.chat_panel.btn_send.setEnabled(False)
+        if not self.agent.mock_ai and (
+            not self.agent.model_registry.list_models() or not self.agent.active_model_entry_id
+        ):
+            self.chat_panel.append_message(
+                t("system_sender"),
+                t("no_model_configured"),
+                is_user=False,
+            )
+            return
+
+        self.chat_panel.set_busy(True)
         self.effort_slider.setEnabled(False)
         
         # Canlı Sayaç ve Durum Metni Başlat (timer ile status metni çakışmaz)
@@ -917,8 +1295,45 @@ class MainWindow(QMainWindow):
         worker.error.connect(self.on_agent_error)
         worker.status.connect(self.update_thinking_status)
         worker.approval_requested.connect(self._on_tool_approval_requested)
+        worker.ask_user_requested.connect(self._on_ask_user_requested)
+        worker.stream_delta.connect(self.chat_panel.append_stream_delta)
+        worker.activity_event.connect(self.activity_panel.record_event)
+        worker.terminal_output.connect(self.terminal_panel.append_command_result)
         worker.stopped.connect(lambda w=worker: self._on_worker_stopped(w))
         worker.start()
+
+    def _on_ask_user_requested(self, request_id: str, question: str, options: object):
+        """Displays a non-blocking QInputDialog for agent ask_user clarification requests."""
+        worker = self.sender()
+        if not isinstance(worker, AgentWorker):
+            worker = self._worker
+        if worker is None or worker is not self._worker or worker._cancel_event.is_set():
+            self.agent.ask_user_broker.cancel_request(request_id)
+            return
+
+        clean_opts = [str(o) for o in (options if isinstance(options, list) else []) if str(o).strip()]
+        prompt = f"{t('ask_user_prompt_prefix')}\n\n{question}"
+        dialog = QInputDialog(self)
+        dialog.setWindowTitle(t("ask_user_title"))
+        dialog.setLabelText(prompt)
+        if clean_opts:
+            dialog.setComboBoxItems(clean_opts)
+            dialog.setComboBoxEditable(True)
+        self._active_ask_dialog = dialog
+        try:
+            accepted = dialog.exec() == QInputDialog.Accepted
+            if accepted and not worker._cancel_event.is_set():
+                self.agent.ask_user_broker.submit_answer(request_id, dialog.textValue())
+            else:
+                self.agent.ask_user_broker.cancel_request(request_id)
+                self.chat_panel.append_message(
+                    t("system_sender"),
+                    t("ask_user_cancelled"),
+                    is_user=False,
+                )
+        finally:
+            if self._active_ask_dialog is dialog:
+                self._active_ask_dialog = None
 
     def _on_tool_approval_requested(self, tool_name: str, parameters: object):
         """Full Ask modunda worker thread'in beklediği araç onay penceresini ana GUI thread'inde gösterir."""
@@ -948,7 +1363,7 @@ class MainWindow(QMainWindow):
         self.chat_panel.lbl_thinking.setText(f"{status_text} ({time_str})")
 
     def update_thinking_status(self, msg: str):
-        self._thinking_status_text = f"OmniAgent_İDE: {msg}"
+        self._thinking_status_text = f"OmniAgent_IDE: {msg}"
         self._render_thinking_label()
         self.chat_panel.lbl_thinking.show()
 
@@ -974,11 +1389,11 @@ class MainWindow(QMainWindow):
                 pass
         
         msg_id = len(self.agent.conversation_history) - 1
-        self.chat_panel.append_markdown("OmniAgent_İDE", response, msg_id=msg_id)
+        self.chat_panel.append_markdown("OmniAgent_IDE", response, msg_id=msg_id)
         self._worker = None
         self.workspace_tree.refresh_chat_list()
         self.update_monitor()
-        self.chat_panel.btn_send.setEnabled(True)
+        self.chat_panel.set_busy(False)
         self.effort_slider.setEnabled(True)
 
     def on_agent_error(self, error: str):
@@ -991,7 +1406,7 @@ class MainWindow(QMainWindow):
             t("error_sender"), f"<span style='color:#FF6B6B;'>{safe_err}</span>", is_user=False, allow_html=True
         )
         self._worker = None
-        self.chat_panel.btn_send.setEnabled(True)
+        self.chat_panel.set_busy(False)
         self.effort_slider.setEnabled(True)
 
     # ──────────────────────────────────────────
@@ -1018,19 +1433,19 @@ class MainWindow(QMainWindow):
     def setup_shortcuts(self):
         self.shortcut_u = QShortcut(QKeySequence("Ctrl+U"), self)
         self.shortcut_u.activated.connect(self.trigger_ocr)
-        self.workspace_tree.btn_ocr.clicked.connect(self.trigger_ocr)
+        self.workspace_tree.act_ocr.triggered.connect(self.trigger_ocr)
 
         self.shortcut_b = QShortcut(QKeySequence("Ctrl+B"), self)
         self.shortcut_b.activated.connect(self.trigger_git)
-        self.workspace_tree.btn_git.clicked.connect(self.trigger_git)
+        self.workspace_tree.act_git.triggered.connect(self.trigger_git)
 
         self.shortcut_w = QShortcut(QKeySequence("Ctrl+W"), self)
         self.shortcut_w.activated.connect(self.trigger_web_search)
-        self.workspace_tree.btn_web.clicked.connect(self.trigger_web_search)
+        self.workspace_tree.act_web.triggered.connect(self.trigger_web_search)
 
         self.shortcut_j = QShortcut(QKeySequence("Ctrl+J"), self)
         self.shortcut_j.activated.connect(self.trigger_rev_eng)
-        self.workspace_tree.btn_reverse.clicked.connect(self.trigger_rev_eng)
+        self.workspace_tree.act_reverse.triggered.connect(self.trigger_rev_eng)
 
         self.shortcut_m = QShortcut(QKeySequence("Ctrl+M"), self)
         self.shortcut_m.activated.connect(self.open_model_manager)
@@ -1050,6 +1465,12 @@ class MainWindow(QMainWindow):
         self.shortcut_settings = QShortcut(QKeySequence("Ctrl+,"), self)
         self.shortcut_settings.activated.connect(self.open_settings_dialog)
 
+        self.shortcut_guide = QShortcut(QKeySequence("F1"), self)
+        self.shortcut_guide.activated.connect(self.open_guide_dialog)
+
+        self.shortcut_model_ctx = QShortcut(QKeySequence("Ctrl+E"), self)
+        self.shortcut_model_ctx.activated.connect(self.open_model_context_dialog)
+
 
 
 
@@ -1063,7 +1484,7 @@ class MainWindow(QMainWindow):
         )
         if ok and query:
             self.chat_panel.append_message(t("user_system_sender"), t("web_search_started", query=query))
-            sys_msg = f"[SİSTEM DİREKTİFİ] Kullanıcı şu konu hakkında derinlemesine bir web araştırması yapmanı talep etti: '{query}'. Lütfen browser_search, browser_fetch ve browser_analyze araçlarını kullanarak kapsamlı araştırma yap."
+            sys_msg = t("sys_web_directive", query=query)
             self.process_message(sys_msg)
 
     def trigger_rev_eng(self):
@@ -1073,7 +1494,7 @@ class MainWindow(QMainWindow):
         )
         if ok and target:
             self.chat_panel.append_message(t("user_system_sender"), t("rev_eng_started", target=target))
-            sys_msg = f"[SİSTEM DİREKTİFİ] Kullanıcı şu hedef üzerinde tersine mühendislik ve dinamik analiz yapmanı talep etti: '{target}'. Lütfen list_processes, read_memory, execute_terminal gibi araçları kullanarak tam yetkili analiz et."
+            sys_msg = t("sys_rev_directive", target=target)
             self.process_message(sys_msg)
 
     def _run_bg_task(self, fn, on_done, on_fail, *args, **kwargs):
@@ -1108,7 +1529,7 @@ class MainWindow(QMainWindow):
                 self.chat_panel.append_markdown(t("ocr_result_sender"), f"{t('ocr_detected_header')}\n\n{text}")
                 self.agent.conversation_history.append({
                     "role": "user",
-                    "content": f"[Sistem Bilgisi] OCR İşlemi Yapıldı. Görselin içeriği:\n{text}"
+                    "content": t("sys_ocr_info", text=text),
                 })
                 self.agent.save_chat()
             else:
@@ -1151,7 +1572,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, t("git_invalid_repo_title"), t("git_invalid_repo_msg"))
             return
 
-        repos_root = os.path.join(PROJECT_ROOT, "cache", "repos")
+        repos_root = REPOS_DIR
         clone_dir = os.path.abspath(os.path.join(repos_root, repo_name))
         if os.path.commonpath([os.path.abspath(repos_root), clone_dir]) != os.path.abspath(repos_root):
             QMessageBox.warning(self, t("git_sec_err_title"), t("git_sec_err_msg"))

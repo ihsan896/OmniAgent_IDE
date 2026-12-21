@@ -11,6 +11,7 @@ from typing import Dict, Optional
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -44,7 +45,8 @@ from core.model_registry import (
 )
 from ui.add_key_dialog import AddKeyDialog
 from ui.hardware_recommender_dialog import CatalogSyncWorker
-from ui.theme_manager import get_theme
+from ui.theme_manager import configure_dialog_window, get_theme
+from ui.worker_utils import shutdown_worker
 
 
 class ModelManagerDialog(QDialog):
@@ -69,8 +71,9 @@ class ModelManagerDialog(QDialog):
         self._catalog_rows: list[dict] = []
         self._catalog_sync_worker: Optional[CatalogSyncWorker] = None
 
-        self.setWindowTitle("⚙️ Modeller & API Yönetimi")
-        self.resize(900, 600)
+        self.setWindowTitle(t("mm_title"))
+        self.resize(940, 620)
+        configure_dialog_window(self, min_width=600, min_height=420)
         p = self.theme
         self.setStyleSheet(f"""
             QDialog {{ background-color: {p['bg_main']}; color: {p['text_primary']}; }}
@@ -110,8 +113,8 @@ class ModelManagerDialog(QDialog):
         self.tab_models = self._build_models_tab()
         self.tab_keys = self._build_keys_tab()
         self.tab_catalog = self._build_catalog_tab()
-        self.tabs.addTab(self.tab_models, "🤖 Modeller")
-        self.tabs.addTab(self.tab_keys, "🔑 API Anahtarları")
+        self.tabs.addTab(self.tab_models, t("mm_tab_models"))
+        self.tabs.addTab(self.tab_keys, t("mm_tab_keys"))
         self.tabs.addTab(self.tab_catalog, t("catalog_tab"))
         root_layout.addWidget(self.tabs)
 
@@ -136,33 +139,39 @@ class ModelManagerDialog(QDialog):
         left_layout = QVBoxLayout(left)
         left_layout.setContentsMargins(0, 0, 6, 0)
 
-        lbl_list = QLabel("Kayıtlı Modeller (cache/models.json):")
+        lbl_list = QLabel(t("mm_registered_models"))
         lbl_list.setStyleSheet("font-weight: bold;")
         left_layout.addWidget(lbl_list)
 
         self.list_models = QListWidget()
+        self.list_models.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.list_models.currentItemChanged.connect(self._on_model_selected)
         left_layout.addWidget(self.list_models)
 
         left_btns = QHBoxLayout()
-        self.btn_new_model = QPushButton("➕ Yeni Model")
-        self.btn_new_model.setStyleSheet("background-color: #0E639C; font-weight: bold;")
+        self.btn_new_model = QPushButton(t("mm_new_model"))
+        self.btn_new_model.setStyleSheet("background-color: #0E639C; color: #FFFFFF; font-weight: bold;")
         self.btn_new_model.clicked.connect(self._prepare_new_model)
 
-        self.btn_delete_model = QPushButton("🗑 Sil")
-        self.btn_delete_model.setStyleSheet("background-color: #8B2626;")
+        self.btn_delete_model = QPushButton(t("mm_delete_selected"))
+        self.btn_delete_model.setStyleSheet("background-color: #8B2626; color: #FFFFFF;")
         self.btn_delete_model.clicked.connect(self._delete_selected_model)
 
         left_btns.addWidget(self.btn_new_model)
         left_btns.addWidget(self.btn_delete_model)
         left_layout.addLayout(left_btns)
 
+        self.btn_prune_ghosts = QPushButton(t("btn_prune_ghosts"))
+        self.btn_prune_ghosts.setStyleSheet("background-color: #8C5E14; color: #FFFFFF; font-weight: bold;")
+        self.btn_prune_ghosts.clicked.connect(self._prune_ghost_models)
+        left_layout.addWidget(self.btn_prune_ghosts)
+
         self.btn_add_key_quick = QPushButton(t("btn_add_key"))
         self.btn_add_key_quick.setStyleSheet("background-color: #1B7A43; color: #FFFFFF; font-weight: bold;")
         self.btn_add_key_quick.clicked.connect(self._open_add_key_dialog)
         left_layout.addWidget(self.btn_add_key_quick)
 
-        self.btn_reset_defaults = QPushButton("↺ Varsayılanları Geri Yükle")
+        self.btn_reset_defaults = QPushButton(t("mm_reset_defaults"))
         self.btn_reset_defaults.clicked.connect(self._reset_default_models)
         left_layout.addWidget(self.btn_reset_defaults)
 
@@ -173,7 +182,7 @@ class ModelManagerDialog(QDialog):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(8, 0, 0, 0)
 
-        self.lbl_form_mode = QLabel("Yeni Model Ekle")
+        self.lbl_form_mode = QLabel(t("mm_form_new"))
         self.lbl_form_mode.setStyleSheet("font-weight: bold; color: #4EC9B0; font-size: 13px;")
         right_layout.addWidget(self.lbl_form_mode)
 
@@ -181,46 +190,44 @@ class ModelManagerDialog(QDialog):
         form.setLabelAlignment(Qt.AlignRight)
 
         self.inp_display_name = QLineEdit()
-        self.inp_display_name.setPlaceholderText("Örn: LM Studio - DeepSeek Coder V2")
-        form.addRow("Görünen İsim:", self.inp_display_name)
+        self.inp_display_name.setPlaceholderText(t("mm_ph_display_name"))
+        form.addRow(t("mm_lbl_display_name"), self.inp_display_name)
 
         self.cmb_provider = QComboBox()
         for prov in SUPPORTED_PROVIDERS:
             self.cmb_provider.addItem(PROVIDER_LABELS.get(prov, prov), prov)
         self.cmb_provider.currentIndexChanged.connect(self._on_provider_changed)
-        form.addRow("Sağlayıcı Türü:", self.cmb_provider)
+        form.addRow(t("mm_lbl_provider"), self.cmb_provider)
 
         self.inp_model_id = QLineEdit()
-        self.inp_model_id.setPlaceholderText("Örn: qwen3.5:4b, gemini-2.5-flash, gpt-4o")
-        form.addRow("Model ID:", self.inp_model_id)
+        self.inp_model_id.setPlaceholderText(t("mm_ph_model_id"))
+        form.addRow(t("mm_lbl_model_id"), self.inp_model_id)
 
         self.inp_base_url = QLineEdit()
-        self.inp_base_url.setPlaceholderText("Opsiyonel (OpenAI-Uyumlu için zorunlu)")
-        form.addRow("Base URL:", self.inp_base_url)
+        self.inp_base_url.setPlaceholderText(t("mm_ph_base_url"))
+        form.addRow(t("mm_lbl_base_url"), self.inp_base_url)
 
         self.inp_key_name = QLineEdit()
-        self.inp_key_name.setPlaceholderText("Örn: OPENROUTER_API_KEY veya CUSTOM_API_KEY")
-        form.addRow("API Key Adı:", self.inp_key_name)
+        self.inp_key_name.setPlaceholderText(t("mm_ph_key_name"))
+        form.addRow(t("mm_lbl_key_name"), self.inp_key_name)
 
         self.spn_max_ctx = QSpinBox()
         self.spn_max_ctx.setRange(1024, 2_000_000)
         self.spn_max_ctx.setSingleStep(1024)
         self.spn_max_ctx.setValue(16384)
-        form.addRow("Max Context:", self.spn_max_ctx)
+        form.addRow(t("mm_lbl_max_ctx"), self.spn_max_ctx)
 
         self.spn_temperature = QDoubleSpinBox()
         self.spn_temperature.setRange(0.0, 2.0)
         self.spn_temperature.setSingleStep(0.05)
         self.spn_temperature.setDecimals(2)
         self.spn_temperature.setValue(0.30)
-        form.addRow("Temperature:", self.spn_temperature)
+        form.addRow(t("mm_lbl_temp"), self.spn_temperature)
 
         self.txt_system_prompt = QPlainTextEdit()
-        self.txt_system_prompt.setPlaceholderText(
-            "Opsiyonel: Bu modele özel ek sansürsüz sistem direktifi..."
-        )
+        self.txt_system_prompt.setPlaceholderText(t("mm_ph_sys_prompt"))
         self.txt_system_prompt.setFixedHeight(75)
-        form.addRow("Özel System Prompt:", self.txt_system_prompt)
+        form.addRow(t("mm_lbl_sys_prompt"), self.txt_system_prompt)
 
         self.txt_model_memory = QPlainTextEdit()
         self.txt_model_memory.setPlaceholderText(t("add_key_ph_memory"))
@@ -231,15 +238,15 @@ class ModelManagerDialog(QDialog):
 
         save_row = QHBoxLayout()
         save_row.addStretch()
-        self.btn_save_model = QPushButton("💾 Modeli Kaydet / Güncelle")
-        self.btn_save_model.setStyleSheet("background-color: #1B7A43; font-weight: bold;")
+        self.btn_save_model = QPushButton(t("mm_btn_save_model"))
+        self.btn_save_model.setStyleSheet("background-color: #1B7A43; color: #FFFFFF; font-weight: bold;")
         self.btn_save_model.clicked.connect(self._save_model_form)
         save_row.addWidget(self.btn_save_model)
         right_layout.addLayout(save_row)
         right_layout.addStretch()
 
         splitter.addWidget(right)
-        splitter.setSizes([310, 510])
+        splitter.setSizes([330, 520])
         layout.addWidget(splitter)
 
         self._on_provider_changed()
@@ -250,16 +257,16 @@ class ModelManagerDialog(QDialog):
         default_url = DEFAULT_PROVIDER_BASE_URLS.get(prov, "")
         default_key = DEFAULT_PROVIDER_KEY_NAMES.get(prov, "")
         if prov == "openai_compatible":
-            self.inp_base_url.setPlaceholderText(f"Zorunlu (Örn: {default_url})")
+            self.inp_base_url.setPlaceholderText(t("mm_ph_base_url_req", url=default_url))
         elif default_url:
-            self.inp_base_url.setPlaceholderText(f"Varsayılan: {default_url}")
+            self.inp_base_url.setPlaceholderText(t("mm_ph_base_url_def", url=default_url))
         else:
-            self.inp_base_url.setPlaceholderText("Bu sağlayıcı için gerekmez")
+            self.inp_base_url.setPlaceholderText(t("mm_ph_base_url_none"))
 
         if default_key:
-            self.inp_key_name.setPlaceholderText(f"Varsayılan: {default_key}")
+            self.inp_key_name.setPlaceholderText(t("mm_ph_key_name_def", key_name=default_key))
         else:
-            self.inp_key_name.setPlaceholderText("Yerel Ollama için boş bırakılabilir")
+            self.inp_key_name.setPlaceholderText(t("mm_ph_key_name_none"))
 
     def _load_models_list(self, select_id: Optional[str] = None):
         self.list_models.blockSignals(True)
@@ -289,7 +296,7 @@ class ModelManagerDialog(QDialog):
         if not entry:
             return
         self._editing_id = entry["id"]
-        self.lbl_form_mode.setText(f"Model Düzenle: {entry['display_name']}")
+        self.lbl_form_mode.setText(t("mm_form_edit", name=entry["display_name"]))
         self.inp_display_name.setText(entry["display_name"])
 
         prov_idx = self.cmb_provider.findData(entry["provider"])
@@ -306,7 +313,7 @@ class ModelManagerDialog(QDialog):
     def _prepare_new_model(self):
         self._editing_id = None
         self.list_models.clearSelection()
-        self.lbl_form_mode.setText("➕ Yeni Model Ekle")
+        self.lbl_form_mode.setText(t("mm_form_new"))
         self.inp_display_name.clear()
         self.cmb_provider.setCurrentIndex(0)
         self.inp_model_id.clear()
@@ -336,30 +343,95 @@ class ModelManagerDialog(QDialog):
             else:
                 saved = self.registry.add_model(payload)
         except Exception as e:
-            QMessageBox.warning(self, "Doğrulama Hatası", str(e))
+            QMessageBox.warning(self, t("mm_err_validation"), str(e))
             return
 
         self._load_models_list(select_id=saved["id"])
         self.models_updated.emit()
 
     def _delete_selected_model(self):
-        item = self.list_models.currentItem()
-        if not item:
+        selected_items = self.list_models.selectedItems()
+        if not selected_items:
+            cur = self.list_models.currentItem()
+            if cur is not None:
+                selected_items = [cur]
+        if not selected_items:
             return
-        if self.list_models.count() <= 1:
-            QMessageBox.warning(self, "İşlem Engellendi", "En az bir model kayıtlı kalmalıdır.")
+        entry_ids = [it.data(Qt.UserRole) for it in selected_items if it.data(Qt.UserRole)]
+        if not entry_ids:
             return
-        entry_id = item.data(Qt.UserRole)
-        if self.registry.delete_model(entry_id):
+        if len(entry_ids) > 1:
+            reply = QMessageBox.question(
+                self,
+                t("mm_delete_selected"),
+                t("mm_confirm_delete_many", count=len(entry_ids)),
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+        if self.registry.delete_models(entry_ids) > 0:
             self._editing_id = None
             self._load_models_list()
             self.models_updated.emit()
 
+    def _prune_ghost_models(self):
+        from core.agent import OLLAMA_MODEL_MAPPING
+
+        installed, source = self.registry.list_installed_ollama_tags()
+        keys = self.registry.load_api_keys()
+        ghosts = self.registry.find_ghost_models(
+            installed_ollama=installed,
+            api_keys=keys,
+            ollama_mapping=OLLAMA_MODEL_MAPPING,
+            include_unverified_local=False,
+        )
+        if not ghosts:
+            msg = t("prune_none_msg")
+            if source == "offline":
+                msg = f"{msg}\n\n{t('prune_ollama_offline_note')}"
+            QMessageBox.information(self, t("prune_none_title"), msg)
+            return
+
+        preview_lines = []
+        for g in ghosts[:15]:
+            reason_lbl = t("prune_reason_ollama") if g.get("ghost_reason") == "ollama_not_installed" else t("prune_reason_key")
+            preview_lines.append(f"• {g.get('display_name') or g.get('model_id')} ({reason_lbl})")
+        if len(ghosts) > 15:
+            preview_lines.append(f"... (+{len(ghosts) - 15})")
+
+        prompt = t("prune_confirm_msg", count=len(ghosts), items="\n".join(preview_lines))
+        if source == "offline":
+            prompt = f"{prompt}\n\n{t('prune_ollama_offline_note')}"
+
+        reply = QMessageBox.question(
+            self,
+            t("prune_confirm_title"),
+            prompt,
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return
+
+        result = self.registry.prune_ghost_models(
+            installed_ollama=installed,
+            api_keys=keys,
+            ollama_mapping=OLLAMA_MODEL_MAPPING,
+            include_unverified_local=False,
+        )
+        self._editing_id = None
+        self._load_models_list()
+        self.models_updated.emit()
+        QMessageBox.information(
+            self,
+            t("prune_confirm_title"),
+            t("prune_done_msg", count=result["removed_count"], remaining=result["remaining_count"]),
+        )
+
     def _reset_default_models(self):
         reply = QMessageBox.question(
             self,
-            "Varsayılanlara Dön",
-            "Tüm model listesi varsayılan 11 yerleşik modele sıfırlansın mı?",
+            t("mm_confirm_reset_title"),
+            t("mm_confirm_reset_msg"),
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
@@ -375,15 +447,12 @@ class ModelManagerDialog(QDialog):
         widget = QWidget()
         layout = QVBoxLayout(widget)
 
-        info = QLabel(
-            "API anahtarları yalnızca yerel cache/keys.json (chmod 600) dosyasına kaydedilir "
-            "ve yeniden başlatma gerektirmeden anında aktif olur."
-        )
+        info = QLabel(t("mm_keys_info"))
         info.setWordWrap(True)
         info.setStyleSheet("color: #9CDCFE; font-size: 12px;")
         layout.addWidget(info)
 
-        self.cb_show_keys = QCheckBox("👁 Anahtarları görünür yap")
+        self.cb_show_keys = QCheckBox(t("mm_show_keys"))
         self.cb_show_keys.toggled.connect(self._toggle_key_visibility)
         key_top_row = QHBoxLayout()
         key_top_row.addWidget(self.cb_show_keys)
@@ -396,7 +465,9 @@ class ModelManagerDialog(QDialog):
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setStyleSheet("QScrollArea { border: 1px solid #333333; background-color: #1A1A1A; }")
+        from ui.theme_manager import get_active_theme
+        _p = get_active_theme()
+        scroll.setStyleSheet(f"QScrollArea {{ border: 1px solid {_p['border']}; background-color: {_p['bg_surface']}; }}")
         self.keys_container = QWidget()
         self.keys_form = QFormLayout(self.keys_container)
         self.keys_form.setLabelAlignment(Qt.AlignRight)
@@ -406,11 +477,11 @@ class ModelManagerDialog(QDialog):
         # Özel API anahtarı ekleme satırı
         custom_row = QHBoxLayout()
         self.inp_new_key_name = QLineEdit()
-        self.inp_new_key_name.setPlaceholderText("Yeni Anahtar Adı (örn: TOGETHER_API_KEY)")
+        self.inp_new_key_name.setPlaceholderText(t("mm_ph_new_key_name"))
         self.inp_new_key_val = QLineEdit()
         self.inp_new_key_val.setEchoMode(QLineEdit.Password)
-        self.inp_new_key_val.setPlaceholderText("API Anahtar Değeri")
-        btn_add_key = QPushButton("➕ Anahtar Ekle")
+        self.inp_new_key_val.setPlaceholderText(t("mm_ph_new_key_val"))
+        btn_add_key = QPushButton(t("mm_btn_add_key_row"))
         btn_add_key.clicked.connect(self._add_custom_key_row)
         custom_row.addWidget(self.inp_new_key_name, 2)
         custom_row.addWidget(self.inp_new_key_val, 3)
@@ -419,8 +490,8 @@ class ModelManagerDialog(QDialog):
 
         save_row = QHBoxLayout()
         save_row.addStretch()
-        self.btn_save_keys = QPushButton("💾 API Anahtarlarını Kaydet ve Uygula")
-        self.btn_save_keys.setStyleSheet("background-color: #1B7A43; font-weight: bold;")
+        self.btn_save_keys = QPushButton(t("mm_btn_save_keys"))
+        self.btn_save_keys.setStyleSheet("background-color: #1B7A43; color: #FFFFFF; font-weight: bold;")
         self.btn_save_keys.clicked.connect(self._save_keys_form)
         save_row.addWidget(self.btn_save_keys)
         layout.addLayout(save_row)
@@ -457,7 +528,7 @@ class ModelManagerDialog(QDialog):
         for key_name in ordered_names:
             inp = QLineEdit(keys.get(key_name, ""))
             inp.setEchoMode(echo)
-            inp.setPlaceholderText(f"{key_name} değerini girin...")
+            inp.setPlaceholderText(t("mm_ph_key_val", key_name=key_name))
             self._key_inputs[key_name] = inp
             self.keys_form.addRow(f"{key_name}:", inp)
 
@@ -471,7 +542,7 @@ class ModelManagerDialog(QDialog):
         name = self.inp_new_key_name.text().strip()
         val = self.inp_new_key_val.text().strip()
         if not name:
-            QMessageBox.warning(self, "Eksik Ad", "Lütfen geçerli bir API anahtar adı girin.")
+            QMessageBox.warning(self, t("mm_missing_key_title"), t("mm_missing_key_msg"))
             return
         if name in self._key_inputs:
             self._key_inputs[name].setText(val)
@@ -488,13 +559,13 @@ class ModelManagerDialog(QDialog):
         try:
             self.registry.save_api_keys(payload)
         except Exception as e:
-            QMessageBox.critical(self, "Kayıt Hatası", f"API anahtarları kaydedilemedi: {e}")
+            QMessageBox.critical(self, t("mm_save_err_title"), t("mm_save_err_msg", error=e))
             return
         self.keys_updated.emit()
         QMessageBox.information(
             self,
-            "Kaydedildi",
-            "API anahtarları cache/keys.json dosyasına kaydedildi ve anında aktif edildi.",
+            t("mm_saved_title"),
+            t("mm_saved_keys_msg"),
         )
 
     # ──────────────────────────────────────────
@@ -560,8 +631,13 @@ class ModelManagerDialog(QDialog):
 
         meta = self.catalog_manager.get_meta()
         self.lbl_catalog_meta.setText(
-            f"cache/catalog.json — {meta['total_count']} model "
-            f"({meta['local_count']} yerel, {meta['cloud_count']} bulut) | Son senkron: {meta['synced_at']}"
+            t(
+                "mm_catalog_meta",
+                total=meta["total_count"],
+                local=meta["local_count"],
+                cloud=meta["cloud_count"],
+                synced=meta["synced_at"],
+            )
         )
 
         self.list_catalog.clear()
@@ -656,6 +732,14 @@ class ModelManagerDialog(QDialog):
         QMessageBox.information(self, t("catalog_tab"), t("catalog_added_msg", name=saved["display_name"]))
 
     def closeEvent(self, event):
-        if self._catalog_sync_worker is not None and self._catalog_sync_worker.isRunning():
-            self._catalog_sync_worker.wait(1500)
+        sw = self._catalog_sync_worker
+        self._catalog_sync_worker = None
+        shutdown_worker(
+            sw,
+            disconnect_pairs=(
+                (sw.synced, self._on_catalog_synced),
+                (sw.failed, self._on_catalog_sync_failed),
+            ) if sw is not None else (),
+            wait_ms=1500,
+        )
         super().closeEvent(event)

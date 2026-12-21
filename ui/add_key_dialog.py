@@ -32,35 +32,8 @@ from PySide6.QtWidgets import (
 from core.i18n import t
 from core.key_detector import detect_and_fetch_models
 from core.model_registry import DEFAULT_PROVIDER_KEY_NAMES, ModelRegistry
-from ui.theme_manager import get_theme
-
-_RETIRED_KEY_WORKERS: List[QThread] = []
-
-
-def _retire_key_worker(worker: Optional[QThread]) -> None:
-    if worker is None:
-        return
-    try:
-        worker.setParent(None)
-    except Exception:
-        pass
-    if worker not in _RETIRED_KEY_WORKERS:
-        _RETIRED_KEY_WORKERS.append(worker)
-
-    def _cleanup(w=worker):
-        if w in _RETIRED_KEY_WORKERS:
-            _RETIRED_KEY_WORKERS.remove(w)
-        try:
-            w.deleteLater()
-        except Exception:
-            pass
-
-    try:
-        worker.finished.connect(_cleanup)
-    except Exception:
-        pass
-    if not worker.isRunning():
-        _cleanup()
+from ui.theme_manager import configure_dialog_window, get_theme
+from ui.worker_utils import shutdown_worker
 
 
 class KeyDetectWorker(QThread):
@@ -100,9 +73,12 @@ class AddKeyDialog(QDialog):
         self._detect_worker: Optional[KeyDetectWorker] = None
         self._detection_result: Optional[Dict[str, Any]] = None
         self._discovered_models: List[Dict[str, Any]] = []
+        self._all_discovered_models: List[Dict[str, Any]] = []
+        self._ctx_user_modified: bool = False
 
         self.setWindowTitle(t("add_key_title"))
         self.resize(740, 620)
+        configure_dialog_window(self, min_width=520, min_height=420)
         self._apply_theme_styles()
         self._init_ui()
 
@@ -164,11 +140,29 @@ class AddKeyDialog(QDialog):
         key_row.addWidget(self.inp_api_key, 1)
         key_row.addWidget(self.cb_show_key)
         form.addRow(t("add_key_lbl_key"), key_row)
+        layout.addLayout(form)
 
+        # Advanced Custom Endpoint hidden by default to keep UI clean
+        self.cb_advanced_endpoint = QCheckBox(t("add_key_adv_endpoint"))
+        self.cb_advanced_endpoint.setChecked(False)
+        layout.addWidget(self.cb_advanced_endpoint)
+
+        self.custom_url_container = QWidget()
+        adv_form = QFormLayout(self.custom_url_container)
+        adv_form.setContentsMargins(0, 0, 0, 0)
+        adv_form.setLabelAlignment(Qt.AlignRight)
         self.inp_custom_url = QLineEdit()
         self.inp_custom_url.setPlaceholderText(t("add_key_ph_url"))
-        form.addRow(t("add_key_lbl_url"), self.inp_custom_url)
-        layout.addLayout(form)
+        adv_form.addRow(t("add_key_lbl_url"), self.inp_custom_url)
+        self.custom_url_container.setVisible(False)
+        self.inp_custom_url.setVisible(False)
+        layout.addWidget(self.custom_url_container)
+
+        def _toggle_adv_endpoint(checked: bool):
+            self.custom_url_container.setVisible(bool(checked))
+            self.inp_custom_url.setVisible(bool(checked))
+
+        self.cb_advanced_endpoint.toggled.connect(_toggle_adv_endpoint)
 
         detect_row = QHBoxLayout()
         self.btn_detect = QPushButton(t("add_key_btn_detect"))
@@ -176,18 +170,28 @@ class AddKeyDialog(QDialog):
         self.btn_detect.clicked.connect(self._start_detect)
         detect_row.addWidget(self.btn_detect)
 
+        self.lbl_tier_badge = QLabel("")
+        self.lbl_tier_badge.setVisible(False)
+        detect_row.addWidget(self.lbl_tier_badge)
+
         self.lbl_status = QLabel("")
         self.lbl_status.setWordWrap(True)
         self.lbl_status.setStyleSheet(f"color: {p['assistant_color']}; font-size: 12px;")
         detect_row.addWidget(self.lbl_status, 1)
         layout.addLayout(detect_row)
 
-        # Model arama & çoklu seçim çubuğu
+        # Model search, paid toggle & multi-select bar
         search_row = QHBoxLayout()
         self.inp_search = QLineEdit()
         self.inp_search.setPlaceholderText(t("add_key_search_ph"))
         self.inp_search.textChanged.connect(self._filter_model_list)
         search_row.addWidget(self.inp_search, 1)
+
+        self.cb_show_paid = QCheckBox(t("add_key_show_paid"))
+        self.cb_show_paid.setChecked(False)
+        self.cb_show_paid.setVisible(False)
+        self.cb_show_paid.toggled.connect(lambda _v: self._rebuild_model_list())
+        search_row.addWidget(self.cb_show_paid)
 
         self.btn_sel_all = QPushButton(t("add_key_select_all"))
         self.btn_sel_all.clicked.connect(lambda: self._set_visible_checked(True))
@@ -209,6 +213,7 @@ class AddKeyDialog(QDialog):
         self.spn_ctx.setRange(1024, 2_000_000)
         self.spn_ctx.setSingleStep(4096)
         self.spn_ctx.setValue(65536)
+        self.spn_ctx.valueChanged.connect(self._on_ctx_user_changed)
         cfg_form.addRow(t("add_key_lbl_ctx"), self.spn_ctx)
 
         self.txt_model_memory = QPlainTextEdit()
@@ -234,18 +239,39 @@ class AddKeyDialog(QDialog):
         if self._detect_worker is not None and self._detect_worker.isRunning():
             return
         api_key = self.inp_api_key.text().strip()
-        custom_url = self.inp_custom_url.text().strip()
+        custom_url = (
+            self.inp_custom_url.text().strip()
+            if self.cb_advanced_endpoint.isChecked()
+            else ""
+        )
         if not api_key and not custom_url:
-            QMessageBox.warning(self, t("add_key_title"), "API anahtarı veya özel Base URL girin.")
+            QMessageBox.warning(self, t("add_key_title"), t("add_key_empty_input"))
             return
 
         self.btn_detect.setEnabled(False)
         self.btn_apply.setEnabled(False)
+        self.lbl_tier_badge.setVisible(False)
+        self.cb_show_paid.setVisible(False)
         self.lbl_status.setText(t("add_key_detecting"))
         worker = KeyDetectWorker(api_key, custom_base_url=custom_url, timeout=6.0)
         self._detect_worker = worker
         worker.detected.connect(self.populate_detection_result)
         worker.start()
+
+    def _update_tier_badge(self, tier: str) -> None:
+        t_low = str(tier or "").strip().lower()
+        if t_low == "free":
+            text, bg = t("add_key_tier_free"), "#1B7A43"
+        elif t_low == "local":
+            text, bg = t("add_key_tier_local"), "#6A1B9A"
+        else:
+            text, bg = t("add_key_tier_paid"), "#0E639C"
+        self.lbl_tier_badge.setText(text)
+        self.lbl_tier_badge.setStyleSheet(
+            f"background-color: {bg}; color: #FFFFFF; font-size: 11px; "
+            "font-weight: bold; border-radius: 4px; padding: 3px 8px;"
+        )
+        self.lbl_tier_badge.setVisible(True)
 
     def populate_detection_result(self, res: Dict[str, Any]):
         """Algılama sonucunu ve çekilen güncel model listesini arayüze yükler."""
@@ -253,36 +279,60 @@ class AddKeyDialog(QDialog):
         if not res or not res.get("success"):
             self._detection_result = None
             self._discovered_models = []
+            self._all_discovered_models = []
+            self.lbl_tier_badge.setVisible(False)
+            self.cb_show_paid.setVisible(False)
             self.list_models.clear()
             self.btn_apply.setEnabled(False)
-            self.lbl_status.setText(f"❌ {res.get('error', 'Algılama başarısız.')}")
+            self.lbl_status.setText(f"❌ {res.get('error', t('add_key_detect_failed'))}")
             return
 
         self._detection_result = dict(res)
         self._discovered_models = list(res.get("models") or [])
-        self.lbl_status.setText(
-            t(
-                "add_key_detected",
-                provider=res.get("provider_label", res.get("provider", "")),
-                key_name=res.get("api_key_name", ""),
-                count=len(self._discovered_models),
-            )
+        self._all_discovered_models = list(res.get("all_models") or self._discovered_models)
+        tier = str(res.get("tier") or "paid").strip().lower()
+        self._update_tier_badge(tier)
+
+        free_count = sum(1 for m in self._all_discovered_models if m.get("is_free"))
+        has_hidden_paid = tier == "free" and len(self._all_discovered_models) > free_count
+        self.cb_show_paid.blockSignals(True)
+        self.cb_show_paid.setChecked(False)
+        self.cb_show_paid.setVisible(has_hidden_paid)
+        self.cb_show_paid.blockSignals(False)
+
+        status_msg = t(
+            "add_key_detected",
+            provider=res.get("provider_label", res.get("provider", "")),
+            key_name=res.get("api_key_name", ""),
+            count=len(self._discovered_models),
         )
+        if has_hidden_paid:
+            status_msg = f"{status_msg} {t('add_key_free_only_hint')}"
+        self.lbl_status.setText(status_msg)
         self._rebuild_model_list()
+        self._ctx_user_modified = False
         if self._discovered_models:
-            self.spn_ctx.setValue(int(self._discovered_models[0].get("max_ctx", 65536)))
-        self.btn_apply.setEnabled(len(self._discovered_models) > 0)
+            self._set_ctx_programmatic(int(self._discovered_models[0].get("max_ctx", 65536)))
+        self.btn_apply.setEnabled(self.list_models.count() > 0)
 
     def _rebuild_model_list(self):
         self.list_models.clear()
-        for idx, m in enumerate(self._discovered_models):
+        det_tier = str((self._detection_result or {}).get("tier") or "paid").strip().lower()
+        if det_tier == "free" and self.cb_show_paid.isChecked() and self._all_discovered_models:
+            source = self._all_discovered_models
+        else:
+            source = self._discovered_models
+        for idx, m in enumerate(source):
             ctx = int(m.get("max_ctx") or 32768)
-            item = QListWidgetItem(f"{m['display_name']}  [{m['model_id']}]  ({ctx:,} ctx)")
+            m_tier = str(m.get("tier") or ("free" if m.get("is_free") else "paid")).strip().upper()
+            badge = f"[{m_tier}]"
+            item = QListWidgetItem(f"{badge} {m['display_name']}  [{m['model_id']}]  ({ctx:,} ctx)")
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            # İlk 3 güncel model varsayılan olarak işaretli gelir
+            # Check first 3 visible models by default
             item.setCheckState(Qt.Checked if idx < 3 else Qt.Unchecked)
             item.setData(Qt.UserRole, m)
             self.list_models.addItem(item)
+        self.btn_apply.setEnabled(self.list_models.count() > 0)
         self._filter_model_list()
 
     def _filter_model_list(self):
@@ -298,12 +348,20 @@ class AddKeyDialog(QDialog):
             if not item.isHidden():
                 item.setCheckState(state)
 
+    def _on_ctx_user_changed(self, _value: int):
+        self._ctx_user_modified = True
+
+    def _set_ctx_programmatic(self, value: int):
+        self.spn_ctx.blockSignals(True)
+        self.spn_ctx.setValue(max(1024, min(int(value), 2_000_000)))
+        self.spn_ctx.blockSignals(False)
+
     def _on_model_focused(self, current: Optional[QListWidgetItem], _prev=None):
-        if current is None:
+        if current is None or self._ctx_user_modified:
             return
         meta = current.data(Qt.UserRole)
         if isinstance(meta, dict) and meta.get("max_ctx"):
-            self.spn_ctx.setValue(int(meta["max_ctx"]))
+            self._set_ctx_programmatic(int(meta["max_ctx"]))
 
     def _apply_selection(self):
         if not self._detection_result:
@@ -325,7 +383,8 @@ class AddKeyDialog(QDialog):
             self._detection_result.get("api_key_name")
             or DEFAULT_PROVIDER_KEY_NAMES.get(provider, "CUSTOM_API_KEY")
         )
-        base_url = str(self._detection_result.get("base_url") or self.inp_custom_url.text().strip())
+        adv_url = self.inp_custom_url.text().strip() if self.cb_advanced_endpoint.isChecked() else ""
+        base_url = str(self._detection_result.get("base_url") or adv_url)
         api_key = self.inp_api_key.text().strip()
         custom_ctx = int(self.spn_ctx.value())
         model_memory = self.txt_model_memory.toPlainText().strip()
@@ -340,13 +399,18 @@ class AddKeyDialog(QDialog):
         added_entries: List[Dict[str, Any]] = []
         existing_models = self.registry.list_models()
         for m in selected:
+            effective_ctx = (
+                custom_ctx
+                if self._ctx_user_modified
+                else int(m.get("max_ctx") or custom_ctx)
+            )
             payload = {
                 "display_name": m["display_name"],
                 "provider": provider,
                 "model_id": m["model_id"],
                 "base_url": base_url,
                 "api_key_name": key_name,
-                "max_ctx": custom_ctx,
+                "max_ctx": effective_ctx,
                 "temperature": float(m.get("temperature", 0.3)),
                 "custom_system_prompt": "",
                 "model_memory": model_memory,
@@ -380,17 +444,13 @@ class AddKeyDialog(QDialog):
         self.accept()
 
     def closeEvent(self, event):
-        if self._detect_worker is not None:
-            dw = self._detect_worker
-            self._detect_worker = None
-            try:
-                dw.detected.disconnect(self.populate_detection_result)
-            except Exception:
-                pass
-            if dw.isRunning():
-                dw.wait(1000)
-            if dw.isRunning():
-                _retire_key_worker(dw)
-            else:
-                dw.deleteLater()
+        dw = self._detect_worker
+        self._detect_worker = None
+        shutdown_worker(
+            dw,
+            disconnect_pairs=(
+                (dw.detected, self.populate_detection_result),
+            ) if dw is not None else (),
+            wait_ms=1000,
+        )
         super().closeEvent(event)

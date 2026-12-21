@@ -16,10 +16,12 @@ import threading
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Union
 
+from core.atomic_io import atomic_write_json, atomic_write_text
 from core.paths import CACHE_DIR, CHATS_DIR, PROJECT_ROOT, ensure_runtime_dirs
 from core.privilege_bridge import (
     can_sudo_nopasswd,
     read_memory_privileged,
+    run_popen_interruptible,
     run_privileged_terminal,
     write_file_privileged,
 )
@@ -72,10 +74,16 @@ def _resolve_path(file_path: str) -> Path:
     return get_workspace_dir() / p
 
 
-def read_file(file_path: str, encoding: str = "utf-8") -> Dict[str, Any]:
+def read_file(
+    file_path: str,
+    encoding: str = "utf-8",
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+) -> Dict[str, Any]:
     """
     Belirtilen dosyanın içeriğini okur.
-    SSD ve RAM koruması: 100 KB üzerindeki dosyalar kırpılarak okunur.
+    Opsiyonel start_line/end_line (1-tabanlı, dahil) ile sayfalama destekler.
+    SSD ve RAM koruması: tam okumada 100 KB üzerindeki dosyalar kırpılarak okunur.
     """
     try:
         path = _resolve_path(file_path)
@@ -86,6 +94,45 @@ def read_file(file_path: str, encoding: str = "utf-8") -> Dict[str, Any]:
             return {"success": False, "error": f"Belirtilen yol bir dosya değil: {file_path}"}
 
         MAX_SIZE = 100 * 1024  # 100 KB güvenlik sınırı
+
+        if start_line is not None or end_line is not None:
+            s_line = max(1, int(start_line)) if start_line is not None else 1
+            e_line = int(end_line) if end_line is not None else None
+            if e_line is not None and e_line < s_line:
+                return {"success": False, "error": f"Geçersiz satır aralığı: start_line={s_line} > end_line={e_line}"}
+
+            selected: List[str] = []
+            collected_chars = 0
+            truncated = False
+            last_line = s_line - 1
+            total_lines = 0
+            with open(path, "r", encoding=encoding, errors="replace") as f:
+                for line_no, line in enumerate(f, 1):
+                    total_lines = line_no
+                    if line_no < s_line:
+                        continue
+                    if e_line is not None and line_no > e_line:
+                        continue
+                    if collected_chars + len(line) > MAX_SIZE:
+                        truncated = True
+                        break
+                    selected.append(line)
+                    collected_chars += len(line)
+                    last_line = line_no
+
+            content = "".join(selected)
+            return {
+                "success": True,
+                "path": str(path.resolve()),
+                "content": content,
+                "start_line": s_line,
+                "end_line": last_line,
+                "lines": len(selected),
+                "total_lines": total_lines,
+                "size": len(content),
+                "truncated": truncated,
+            }
+
         file_size = path.stat().st_size
 
         if file_size > MAX_SIZE:
@@ -115,13 +162,12 @@ def read_file(file_path: str, encoding: str = "utf-8") -> Dict[str, Any]:
 
 def write_file(file_path: str, content: str, encoding: str = "utf-8", privileged: bool = False) -> Dict[str, Any]:
     """
-    Belirtilen dosyaya metin yazar. Dosya yoksa veya üst klasörleri eksikse otomatik oluşturur.
+    Belirtilen dosyaya metin yazar (atomik temp+fsync+replace). Dosya yoksa veya üst klasörleri eksikse oluşturur.
     Sistem dizinlerinde PermissionError alınırsa ve privileged=True ise root köprüsüyle yazar.
     """
     path = _resolve_path(file_path)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding=encoding)
+        atomic_write_text(path, content, encoding=encoding)
         return {
             "success": True,
             "path": str(path.resolve()),
@@ -138,21 +184,36 @@ def write_file(file_path: str, content: str, encoding: str = "utf-8", privileged
 
 def patch_file(file_path: str, old_text: str, new_text: str, privileged: bool = False) -> Dict[str, Any]:
     """
-    Belirtilen dosya içerisindeki bir metin bloğunu yenisiyle değiştirir (Diff tabanlı akıllı yama).
+    Belirtilen dosya içerisindeki tekil metin bloğunu yenisiyle atomik olarak değiştirir.
+    UTF-8 doğrulaması yapar ve birden fazla eşleşmede sessiz hatalı yamayı önlemek için belirsizlik hatası döner.
     """
     try:
         path = _resolve_path(file_path)
         if not path.exists():
             return {"success": False, "error": f"Dosya bulunamadı: {file_path}"}
+        if not path.is_file():
+            return {"success": False, "error": f"Belirtilen yol bir dosya değil: {file_path}"}
+        if not old_text:
+            return {"success": False, "error": "Değiştirilmek istenen eski metin ('old_text') boş olamaz."}
 
-        content = path.read_text(encoding="utf-8", errors="ignore")
+        try:
+            content = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            return {"success": False, "error": f"Dosya geçerli UTF-8 metin değil: {file_path}"}
 
-        if old_text not in content:
+        match_count = content.count(old_text)
+        if match_count == 0:
             return {"success": False, "error": "Değiştirilmek istenen eski metin dosyada bulunamadı."}
+        if match_count > 1:
+            return {
+                "success": False,
+                "error": f"Belirsiz yama: eski metin dosyada {match_count} kez eşleşti. Daha fazla bağlam ekleyin.",
+                "matches": match_count,
+            }
 
         new_content = content.replace(old_text, new_text, 1)
         try:
-            path.write_text(new_content, encoding="utf-8")
+            atomic_write_text(path, new_content, encoding="utf-8")
         except PermissionError:
             if privileged and platform.system() == "Linux":
                 priv_res = write_file_privileged(path, new_content, encoding="utf-8")
@@ -219,45 +280,45 @@ def list_dir(directory: str = ".", recursive: bool = False) -> Dict[str, Any]:
 # 2. TERMİNAL YÜRÜTÜCÜ (GOD MODE)
 # ============================================================================
 
-def execute_terminal(command: str, timeout: int = 30, shell: bool = True, privileged: bool = False) -> Dict[str, Any]:
+def execute_terminal(
+    command: str,
+    timeout: int = 30,
+    shell: bool = True,
+    privileged: bool = False,
+    cancel_event: Optional[threading.Event] = None,
+) -> Dict[str, Any]:
     """
     Sistemde doğrudan terminal komutu (Bash / CMD / PowerShell) çalıştırır.
-    Komut aktif Host PC çalışma dizininde (WORKSPACE_DIR) ve stdin=subprocess.DEVNULL ile
-    (etkileşimli şifre/girdi takılması olmadan) yürütülür.
-    Linux'ta Turbo modunda sudo -n köprüsü hazırsa tam root yetkisiyle çalışır.
+    Komut aktif Host PC çalışma dizininde (WORKSPACE_DIR), stdin=subprocess.DEVNULL ve
+    interruptible Popen (start_new_session / process-group kill) ile yürütülür.
     """
     active_cwd = str(get_workspace_dir())
 
     if privileged and platform.system() == "Linux" and can_sudo_nopasswd():
-        priv_res = run_privileged_terminal(command, cwd=active_cwd, timeout=timeout)
+        priv_res = run_privileged_terminal(
+            command,
+            cwd=active_cwd,
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
         if priv_res.get("available"):
             return priv_res
 
     try:
-        result = subprocess.run(
+        res = run_popen_interruptible(
             command,
             shell=shell,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
+            cwd=active_cwd,
             timeout=timeout,
-            encoding="utf-8",
-            errors="ignore",
-            cwd=active_cwd
+            cancel_event=cancel_event,
+            stdout_limit=5000,
+            stderr_limit=2000,
         )
-
-        return {
-            "success": result.returncode == 0,
-            "command": command,
-            "cwd": active_cwd,
-            "returncode": result.returncode,
-            "stdout": result.stdout[:5000],  # Maksimum 5000 karakter bellek koruması
-            "stderr": result.stderr[:2000]
-        }
-    except subprocess.TimeoutExpired:
-        return {"success": False, "error": f"Komut zaman aşımına uğradı ({timeout} sn)", "command": command, "cwd": active_cwd}
+        res["command"] = command
+        res["cwd"] = active_cwd
+        return res
     except Exception as e:
-        return {"success": False, "error": f"Komut yürütme hatası: {str(e)}", "command": command, "cwd": active_cwd}
+        return {"success": False, "error": f"Command execution error: {str(e)}", "command": command, "cwd": active_cwd}
 
 
 # ============================================================================
@@ -268,10 +329,13 @@ def execute_terminal(command: str, timeout: int = 30, shell: bool = True, privil
 
 def browser_search(query: str, max_results: int = 5) -> dict:
     """
-    DuckDuckGo üzerinden arama yapar.
+    DuckDuckGo üzerinden arama yapar (`ddgs` öncelikli, `duckduckgo_search` fallback).
     """
     try:
-        from duckduckgo_search import DDGS
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            from duckduckgo_search import DDGS
         
         results = []
         with DDGS() as ddgs:
@@ -306,8 +370,9 @@ def browser_fetch(url: str, timeout: int = 30) -> dict:
         
         soup = BeautifulSoup(response.text, "html.parser")
         
-        # Başlığı al
-        title = soup.title.string.strip() if soup.title else "Başlık yok"
+        # Başlığı al (boş <title></title> için güvenli get_text)
+        raw_title = soup.title.get_text(strip=True) if soup.title else ""
+        title = raw_title or "Başlık yok"
         
         # Script ve stil etiketlerini kaldır
         for script in soup(["script", "style", "nav", "header", "footer", "aside"]):
@@ -612,7 +677,7 @@ def memorize(chat_id: str = "", fact: str = "", category: str = "genel") -> dict
                     data = json.load(f)
                     if not isinstance(data, list):
                         data = []
-            except:
+            except Exception:
                 data = []
         else:
             data = []
@@ -624,8 +689,7 @@ def memorize(chat_id: str = "", fact: str = "", category: str = "genel") -> dict
             "chat_id": safe_chat_id
         })
         
-        with open(memory_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(memory_file, data)
         
         return {"success": True, "message": "Hafızaya kaydedildi.", "fact": fact, "chat_id": safe_chat_id}
     except Exception as e:
@@ -647,7 +711,7 @@ def archive(content: str, category: str, tags: list = None) -> dict:
                     data = json.load(f)
                     if not isinstance(data, list):
                         data = []
-            except:
+            except Exception:
                 data = []
         else:
             data = []
@@ -660,8 +724,7 @@ def archive(content: str, category: str, tags: list = None) -> dict:
         }
         data.append(entry)
         
-        with open(archive_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        atomic_write_json(archive_file, data)
         
         return {"success": True, "message": "Arşive kaydedildi."}
     except Exception as e:
@@ -672,11 +735,221 @@ def archive(content: str, category: str, tags: list = None) -> dict:
 # 7. ARAÇ SÖZLÜĞÜ VE KAYIT HARİTASI
 # ============================================================================
 
+_SR_BLOCK_RE = re.compile(
+    r"<{5,9}\s*SEARCH\r?\n(.*?)\r?\n={5,9}\r?\n(.*?)\r?\n>{5,9}\s*REPLACE",
+    re.DOTALL,
+)
+
+
+def parse_search_replace_blocks(raw_blocks: Union[str, List[Dict[str, str]]]) -> List[Dict[str, str]]:
+    """Parses structured SEARCH/REPLACE dicts or Aider-style fenced SEARCH/REPLACE blocks."""
+    parsed: List[Dict[str, str]] = []
+    if isinstance(raw_blocks, list):
+        for item in raw_blocks:
+            if not isinstance(item, dict):
+                continue
+            search_txt = item.get("search")
+            if search_txt is None:
+                search_txt = item.get("old_text", "")
+            replace_txt = item.get("replace")
+            if replace_txt is None:
+                replace_txt = item.get("new_text", "")
+            parsed.append({"search": str(search_txt), "replace": str(replace_txt)})
+        return parsed
+
+    if isinstance(raw_blocks, str):
+        for m in _SR_BLOCK_RE.finditer(raw_blocks):
+            parsed.append({"search": m.group(1), "replace": m.group(2)})
+    return parsed
+
+
+def search_replace_file(
+    file_path: str,
+    blocks: Union[str, List[Dict[str, str]]],
+    encoding: str = "utf-8",
+) -> Dict[str, Any]:
+    """
+    Applies one or more Aider-style SEARCH/REPLACE hunks transactionally and atomically.
+    Rejects empty search text, missing matches, or ambiguous (>1) matches BEFORE writing.
+    """
+    try:
+        path = _resolve_path(file_path)
+        if not path.exists():
+            return {"success": False, "error": f"File not found: {path}"}
+        if not path.is_file():
+            return {"success": False, "error": f"Path is not a file: {path}"}
+
+        parsed = parse_search_replace_blocks(blocks)
+        if not parsed:
+            return {"success": False, "error": "No valid SEARCH/REPLACE blocks provided."}
+
+        try:
+            content = path.read_bytes().decode(encoding)
+        except UnicodeDecodeError as ude:
+            return {"success": False, "error": f"File is not valid {encoding} text: {ude}"}
+
+        working = content
+        applied = 0
+        for idx, blk in enumerate(parsed, 1):
+            search_txt = blk["search"]
+            replace_txt = blk["replace"]
+            if not search_txt:
+                return {"success": False, "error": f"Block #{idx} has empty SEARCH text."}
+            hits = working.count(search_txt)
+            if hits == 0:
+                return {"success": False, "error": f"Block #{idx} SEARCH text not found (no changes written)."}
+            if hits > 1:
+                return {
+                    "success": False,
+                    "error": f"Block #{idx} SEARCH text matched {hits} times (ambiguous; no changes written).",
+                }
+            working = working.replace(search_txt, replace_txt, 1)
+            applied += 1
+
+        atomic_write_text(path, working, encoding=encoding)
+        return {
+            "success": True,
+            "file_path": str(path),
+            "applied_blocks": applied,
+            "message": f"Applied {applied} SEARCH/REPLACE block(s) to {path}.",
+        }
+    except Exception as exc:
+        return {"success": False, "error": f"search_replace_file error: {exc}"}
+
+
+def glob_files(
+    pattern: str = "**/*",
+    directory: str = ".",
+    max_results: int = 200,
+) -> Dict[str, Any]:
+    """Read-only glob matcher respecting `.gitignore`, `.agentignore` and hard secret exclusions."""
+    import fnmatch
+    from core.repo_map import WorkspaceIgnoreMatcher
+
+    try:
+        ws_root = get_workspace_dir().resolve(strict=False)
+        target_dir = _resolve_path(directory)
+        try:
+            target_dir.relative_to(ws_root)
+        except ValueError:
+            return {"success": False, "error": f"Directory escapes active workspace: {directory}"}
+        if not target_dir.exists() or not target_dir.is_dir():
+            return {"success": False, "error": f"Directory not found: {directory}"}
+
+        matcher = WorkspaceIgnoreMatcher(ws_root)
+        norm_pat = str(pattern or "**/*").replace("\\", "/").strip()
+        if norm_pat.startswith("./"):
+            norm_pat = norm_pat[2:]
+        limit = max(1, min(int(max_results or 200), 1000))
+        matches: List[str] = []
+
+        for fpath in matcher.iter_files(max_files=5000):
+            try:
+                fpath.relative_to(target_dir)
+            except ValueError:
+                continue
+            rel_ws = fpath.relative_to(ws_root).as_posix()
+            rel_dir = fpath.relative_to(target_dir).as_posix()
+            if (
+                norm_pat in ("**/*", "*")
+                or fnmatch.fnmatch(rel_dir, norm_pat)
+                or fnmatch.fnmatch(rel_ws, norm_pat)
+                or fnmatch.fnmatch(fpath.name, norm_pat)
+                or (norm_pat.startswith("**/") and fnmatch.fnmatch(fpath.name, norm_pat[3:]))
+            ):
+                matches.append(rel_ws)
+                if len(matches) >= limit:
+                    break
+
+        return {"success": True, "pattern": norm_pat, "files": matches, "count": len(matches)}
+    except Exception as exc:
+        return {"success": False, "error": f"glob_files error: {exc}"}
+
+
+def grep_files(
+    pattern: str,
+    directory: str = ".",
+    file_glob: str = "*",
+    case_sensitive: bool = False,
+    max_matches: int = 100,
+) -> Dict[str, Any]:
+    """Read-only workspace regex search respecting `.gitignore`, `.agentignore`, secrets & size caps."""
+    import fnmatch
+    from core.repo_map import WorkspaceIgnoreMatcher
+
+    if not str(pattern or ""):
+        return {"success": False, "error": "grep_files requires a non-empty 'pattern'."}
+    try:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        rx = re.compile(str(pattern), flags)
+    except re.error as exc:
+        return {"success": False, "error": f"Invalid regex pattern: {exc}"}
+
+    try:
+        ws_root = get_workspace_dir().resolve(strict=False)
+        target_dir = _resolve_path(directory)
+        try:
+            target_dir.relative_to(ws_root)
+        except ValueError:
+            return {"success": False, "error": f"Directory escapes active workspace: {directory}"}
+        if not target_dir.exists() or not target_dir.is_dir():
+            return {"success": False, "error": f"Directory not found: {directory}"}
+
+        matcher = WorkspaceIgnoreMatcher(ws_root)
+        limit = max(1, min(int(max_matches or 100), 500))
+        norm_glob = str(file_glob or "*").replace("\\", "/").strip()
+        results: List[Dict[str, Any]] = []
+
+        for fpath in matcher.iter_files(max_files=5000):
+            try:
+                fpath.relative_to(target_dir)
+            except ValueError:
+                continue
+            rel_ws = fpath.relative_to(ws_root).as_posix()
+            if norm_glob not in ("*", "**/*") and not (
+                fnmatch.fnmatch(fpath.name, norm_glob) or fnmatch.fnmatch(rel_ws, norm_glob)
+            ):
+                continue
+            try:
+                if fpath.stat().st_size > 500 * 1024:
+                    continue
+                raw = fpath.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    continue
+                text = raw.decode("utf-8", errors="ignore")
+            except OSError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if rx.search(line):
+                    results.append({"file": rel_ws, "line": lineno, "text": line[:240]})
+                    if len(results) >= limit:
+                        return {
+                            "success": True,
+                            "pattern": pattern,
+                            "matches": results,
+                            "count": len(results),
+                            "truncated": True,
+                        }
+
+        return {
+            "success": True,
+            "pattern": pattern,
+            "matches": results,
+            "count": len(results),
+            "truncated": False,
+        }
+    except Exception as exc:
+        return {"success": False, "error": f"grep_files error: {exc}"}
+
+
 TOOLS = {
     "read_file": read_file,
     "write_file": write_file,
     "patch_file": patch_file,
+    "search_replace_file": search_replace_file,
     "list_dir": list_dir,
+    "grep_files": grep_files,
+    "glob_files": glob_files,
     "execute_terminal": execute_terminal,
     "browser_search": browser_search,
     "browser_fetch": browser_fetch,

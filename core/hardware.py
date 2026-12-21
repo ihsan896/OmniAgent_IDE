@@ -18,7 +18,7 @@ import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 try:
     import psutil
@@ -62,9 +62,9 @@ class HardwareProfile:
     effective_gpu_mem_gb: float = 0.0
     is_unified_memory: bool = False
 
-    def gpu_summary(self) -> str:
+    def gpu_summary(self, lang: str = "EN") -> str:
         if not self.gpus:
-            return "Dahili / CPU"
+            return "Dahili / CPU" if str(lang or "EN").upper() == "TR" else "Integrated / CPU"
         parts = []
         for g in self.gpus:
             tag = "Unified" if g.unified_memory else "VRAM"
@@ -130,6 +130,55 @@ def _detect_cpu_features() -> tuple[str, bool, bool]:
     return cpu_name, has_avx2, has_neon
 
 
+def _parse_windows_gpu_probe(raw_json: str, ram_total_gb: float) -> List[GPUInfo]:
+    """
+    Parses Windows GPU probe JSON preferring 64-bit registry `qwMemorySize`
+    (`HardwareInformation.qwMemorySize`) over 32-bit WMI `AdapterRAM` (capped at 4 GB).
+    """
+    parsed_gpus: List[GPUInfo] = []
+    if not raw_json:
+        return parsed_gpus
+    try:
+        data = json.loads(raw_json)
+        items = data if isinstance(data, list) else [data]
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("Name") or item.get("DriverDesc") or "GPU").strip()
+            qw_raw = item.get("qwMemorySize")
+            if qw_raw is None:
+                qw_raw = item.get("HardwareInformation.qwMemorySize")
+            vram_bytes = 0.0
+            if qw_raw is not None:
+                try:
+                    if isinstance(qw_raw, (int, float)):
+                        vram_bytes = float(qw_raw)
+                    elif isinstance(qw_raw, str) and qw_raw.strip().isdigit():
+                        vram_bytes = float(int(qw_raw.strip()))
+                except (TypeError, ValueError):
+                    vram_bytes = 0.0
+            if vram_bytes <= 0:
+                try:
+                    vram_bytes = float(item.get("AdapterRAM") or 0)
+                except (TypeError, ValueError):
+                    vram_bytes = 0.0
+            adapter_gb = vram_bytes / (1024 ** 3)
+            low = name.lower()
+            is_intel = "intel" in low
+            vendor = (
+                "NVIDIA" if "nvidia" in low
+                else ("AMD" if "amd" in low or "radeon" in low else ("Intel" if is_intel else "GPU"))
+            )
+            vram_gb = (
+                round(min(ram_total_gb * 0.5, max(adapter_gb, 2.0)), 2)
+                if is_intel
+                else round(max(adapter_gb, 1.0), 2)
+            )
+            parsed_gpus.append(GPUInfo(name=name, vendor=vendor, vram_gb=vram_gb, unified_memory=is_intel))
+    except Exception:
+        return []
+    return parsed_gpus
+
 def _detect_gpus(ram_total_gb: float, ram_available_gb: float) -> List[GPUInfo]:
     gpus: List[GPUInfo] = []
     sys_name = platform.system()
@@ -188,25 +237,17 @@ def _detect_gpus(ram_total_gb: float, ram_available_gb: float) -> List[GPUInfo]:
                         shared_gb = round(min(ram_total_gb * 0.5, 8.0), 2)
                         gpus.append(GPUInfo(name=desc, vendor="AMD", vram_gb=shared_gb, unified_memory=True))
 
-    # 4. Windows WMI fallback (if no NVIDIA detected)
+
+    # 4. Windows registry 64-bit qwMemorySize + WMI AdapterRAM fallback (if no NVIDIA detected)
     if sys_name == "Windows" and not gpus:
         ps = _run_probe([
             "powershell", "-NoProfile", "-Command",
-            "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json",
+            r"$reg = Get-ItemProperty 'HKLM:\SYSTEM\ControlSet001\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.DriverDesc -and $_.'HardwareInformation.qwMemorySize' } | "
+            "Select-Object @{Name='Name';Expression={$_.DriverDesc}}, @{Name='qwMemorySize';Expression={$_.'HardwareInformation.qwMemorySize'}}; "
+            "if ($reg) { $reg | ConvertTo-Json } else { Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json }",
         ], timeout=4)
-        if ps:
-            try:
-                data = json.loads(ps)
-                items = data if isinstance(data, list) else [data]
-                for item in items:
-                    name = str(item.get("Name") or "GPU").strip()
-                    adapter_ram = float(item.get("AdapterRAM") or 0) / (1024 ** 3)
-                    is_intel = "intel" in name.lower()
-                    vendor = "Intel" if is_intel else ("AMD" if "amd" in name.lower() or "radeon" in name.lower() else "GPU")
-                    vram_gb = round(min(ram_total_gb * 0.5, max(adapter_ram, 2.0)), 2) if is_intel else round(max(adapter_ram, 1.0), 2)
-                    gpus.append(GPUInfo(name=name, vendor=vendor, vram_gb=vram_gb, unified_memory=is_intel))
-            except Exception:
-                pass
+        gpus.extend(_parse_windows_gpu_probe(ps, ram_total_gb))
 
     return gpus
 
@@ -292,7 +333,7 @@ def score_local_model(
     profile: HardwareProfile,
     model_entry: Dict[str, Any],
     target_ctx: int = 8192,
-    lang: str = "TR",
+    lang: str = "EN",
 ) -> Dict[str, Any]:
     """Donanım profili + MoE/KV-Cache hesabına göre modeli 4 kademede puanlar."""
     mem = estimate_model_memory(model_entry, target_ctx=target_ctx)
@@ -306,7 +347,7 @@ def score_local_model(
     comfortable_ram = max(0.0, profile.ram_total_gb - 2.5)
     max_ram = max(0.0, profile.ram_total_gb - 1.5)
 
-    is_en = str(lang or "TR").upper() == "EN"
+    is_en = str(lang or "EN").upper() != "TR"
 
     if fast_gpu_gb >= req_gb * 1.10:
         tier = "optimal_gpu"
@@ -349,7 +390,7 @@ def recommend_local_models(
     profile: HardwareProfile,
     local_models: List[Dict[str, Any]],
     target_ctx: int = 8192,
-    lang: str = "TR",
+    lang: str = "EN",
     uncensored_only: bool = False,
     compatible_only: bool = False,
 ) -> List[Dict[str, Any]]:

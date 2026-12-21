@@ -15,10 +15,13 @@ import os
 import platform
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Union
 
 _IS_WINDOWS = platform.system() == "Windows"
 _IS_LINUX = platform.system() == "Linux"
@@ -91,11 +94,179 @@ def _elevation_prefix(allow_pkexec: bool = False) -> Optional[list[str]]:
     return None
 
 
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """Terminates a subprocess and its entire process group/tree without hanging."""
+    if proc.poll() is not None:
+        return
+    if _IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            )
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return
+
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    deadline = time.monotonic() + 0.2
+    while proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+
+def run_popen_interruptible(
+    command: Union[str, List[str]],
+    *,
+    shell: bool,
+    cwd: str,
+    timeout: int = 30,
+    cancel_event: Optional[threading.Event] = None,
+    stdout_limit: int = 5000,
+    stderr_limit: int = 2000,
+) -> Dict[str, Any]:
+    """
+    Runs a command via subprocess.Popen in its own process group, reading stdout/stderr
+    on daemon threads to avoid pipe deadlocks and polling cancel_event / timeout every 50ms.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return {
+            "success": False,
+            "cancelled": True,
+            "timed_out": False,
+            "error": "Command cancelled by user.",
+            "returncode": None,
+            "stdout": "",
+            "stderr": "",
+        }
+
+    popen_kwargs: Dict[str, Any] = {
+        "shell": shell,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "cwd": cwd,
+    }
+    if _IS_WINDOWS:
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    proc = subprocess.Popen(command, **popen_kwargs)
+
+    out_chunks: List[bytes] = []
+    err_chunks: List[bytes] = []
+    max_raw_out = max(stdout_limit * 4, 65536)
+    max_raw_err = max(stderr_limit * 4, 32768)
+
+    def _drain(stream: Any, bucket: List[bytes], byte_cap: int) -> None:
+        if stream is None:
+            return
+        total = 0
+        try:
+            while True:
+                chunk = stream.read(4096)
+                if not chunk:
+                    break
+                if total < byte_cap:
+                    take = chunk[: byte_cap - total]
+                    bucket.append(take)
+                    total += len(take)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks, max_raw_out), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks, max_raw_err), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    cancelled = False
+    timed_out = False
+
+    while proc.poll() is None:
+        if cancel_event is not None and cancel_event.is_set():
+            cancelled = True
+            _terminate_process_tree(proc)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _terminate_process_tree(proc)
+            break
+        time.sleep(0.05)
+
+    try:
+        proc.wait(timeout=0.5)
+    except Exception:
+        pass
+    t_out.join(timeout=0.5)
+    t_err.join(timeout=0.5)
+
+    stdout_text = b"".join(out_chunks).decode("utf-8", errors="ignore")[:stdout_limit]
+    stderr_text = b"".join(err_chunks).decode("utf-8", errors="ignore")[:stderr_limit]
+
+    if cancelled:
+        return {
+            "success": False,
+            "cancelled": True,
+            "timed_out": False,
+            "error": "Command cancelled by user.",
+            "returncode": proc.returncode,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+        }
+    if timed_out:
+        return {
+            "success": False,
+            "cancelled": False,
+            "timed_out": True,
+            "error": f"Command timed out ({timeout} s)",
+            "returncode": proc.returncode,
+            "stdout": stdout_text,
+            "stderr": stderr_text,
+        }
+    return {
+        "success": proc.returncode == 0,
+        "cancelled": False,
+        "timed_out": False,
+        "returncode": proc.returncode,
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+    }
+
+
 def run_privileged_terminal(
     command: str,
     cwd: str,
     timeout: int = 30,
     allow_pkexec: bool = False,
+    cancel_event: Optional[threading.Event] = None,
 ) -> Dict[str, Any]:
     """
     Komutu yetkili köprü üzerinden çalıştırır (stdin=subprocess.DEVNULL ile asla şifre beklemez).
@@ -106,41 +277,24 @@ def run_privileged_terminal(
         return {
             "success": False,
             "available": False,
-            "error": "Şifresiz root yetki köprüsü (sudo -n) etkin değil. './install.sh' ile etkinleştirebilirsiniz.",
+            "error": "Şifresiz root yetki köprüsü (sudo -n) etkin değil. Gerekirse manuel sudo veya pkexec yapılandırın.",
         }
 
     wrapped_cmd = f"cd {shlex.quote(cwd)} && {command}"
     argv = prefix + ["/bin/bash", "-lc", wrapped_cmd]
     try:
-        res = subprocess.run(
+        res = run_popen_interruptible(
             argv,
             shell=False,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
+            cwd=cwd,
             timeout=timeout,
-            encoding="utf-8",
-            errors="ignore",
+            cancel_event=cancel_event,
         )
-        return {
-            "success": res.returncode == 0,
-            "available": True,
-            "privileged": True,
-            "command": command,
-            "cwd": cwd,
-            "returncode": res.returncode,
-            "stdout": res.stdout[:5000],
-            "stderr": res.stderr[:2000],
-        }
-    except subprocess.TimeoutExpired:
-        return {
-            "success": False,
-            "available": True,
-            "privileged": True,
-            "error": f"Yetkili komut zaman aşımına uğradı ({timeout} sn)",
-            "command": command,
-            "cwd": cwd,
-        }
+        res["available"] = True
+        res["privileged"] = True
+        res["command"] = command
+        res["cwd"] = cwd
+        return res
     except Exception as e:
         return {
             "success": False,
@@ -166,7 +320,7 @@ def write_file_privileged(
     if prefix is None:
         return {
             "success": False,
-            "error": f"İzin reddedildi ({target_path}). Yetkili yazma için './install.sh' ile root köprüsünü etkinleştirin.",
+            "error": f"İzin reddedildi ({target_path}). Yetkili yazma için manuel sudo/root yetkisi yapılandırın.",
         }
 
     py_helper = (
@@ -214,8 +368,7 @@ def read_memory_privileged(
         return {
             "success": False,
             "error": (
-                "İzin reddedildi. Linux bellek okuma için './install.sh' ile yetki köprüsünü "
-                "(sudo -n / CAP_SYS_PTRACE) etkinleştirin."
+                "İzin reddedildi. Linux bellek okuma için manuel sudo -n veya CAP_SYS_PTRACE yetkisi gereklidir."
             ),
         }
 

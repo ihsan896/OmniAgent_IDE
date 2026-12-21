@@ -2,7 +2,7 @@
 OmniAgent_İDE - Merkezi, Frozen ve Sistem Kurulumu Uyumlu Yol Çözümleyici (core/paths.py)
 Sürüm: 2.0
 Tanım:
-- Normal Python çalışmasında ve portable `.exe` modunda `cache/` ve `logs/` dizinlerini
+- Normal Python çalışmasında ve portable `.exe` modunda `cache/` ve `loglar/` dizinlerini
   doğrudan `PROJECT_ROOT` (depo / `.exe` yanı) içinde tutar.
 - `.deb` (`/opt/omniagent-ide`) veya Windows `Setup.exe` (`C:\\Program Files\\OmniAgent_IDE`)
   gibi salt-okunur sistem kurulumlarında yazılabilirlik denetimi yaparak kalıcı verileri
@@ -81,14 +81,18 @@ IS_SYSTEM_INSTALL: bool = DATA_ROOT.resolve() != PROJECT_ROOT.resolve()
 CACHE_DIR: Path = DATA_ROOT / "cache"
 CHATS_DIR: Path = CACHE_DIR / "chats"
 REPOS_DIR: Path = CACHE_DIR / "repos"
-LOGS_DIR: Path = DATA_ROOT / "logs"
+CHECKPOINTS_DIR: Path = DATA_ROOT / "checkpoints"
+BLUEPRINTS_DIR: Path = DATA_ROOT / "blueprints"
+SKILLS_DIR: Path = DATA_ROOT / "skills"
+ADDONS_DIR: Path = DATA_ROOT / "addons"
+LOGS_DIR: Path = DATA_ROOT / "loglar"
 MODELFILES_DIR: Path = PROJECT_ROOT / "modelfiles"
 ASSETS_DIR: Path = PROJECT_ROOT / "assets"
 
 
 def ensure_runtime_dirs() -> None:
     """Kalıcı çalışma zamanı dizinlerinin varlığını garantiye alır (salt-okunur sistem dizinine dokunmaz)."""
-    targets = [CACHE_DIR, CHATS_DIR, LOGS_DIR]
+    targets = [CACHE_DIR, CHATS_DIR, CHECKPOINTS_DIR, BLUEPRINTS_DIR, SKILLS_DIR, ADDONS_DIR, LOGS_DIR]
     if not IS_SYSTEM_INSTALL:
         targets.append(MODELFILES_DIR)
     for d in targets:
